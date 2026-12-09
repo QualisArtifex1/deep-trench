@@ -573,7 +573,7 @@ function makeRaider() {
 function spawnRaiders(n) {
   for (let i = 0; i < n; i++) {
     const side = n === 1 ? pick([-1, 1]) : (i ? 1 : -1), r = makeRaider();
-    raiders.push({ ...r, alive: true, hp: 3, t: -i * 0.6, side, tx: side * rand(5, 9), ty: rand(30, 40), D: rand(78, 100) + i * 24, ph: rand(0, 6), cool: rand(1.6, 2.4), hold: rand(9, 11) });
+    raiders.push({ ...r, alive: true, hp: 6, t: -i * 0.6, side, tx: side * rand(5, 9), ty: rand(30, 40), D: rand(78, 100) + i * 24, ph: rand(0, 6), cool: rand(1.6, 2.4), hold: rand(9, 11) });
     r.g.position.set(rig.x + side * 30, rig.y + 34, rig.z + 50); r.g.visible = false;
   }
   playCustom('flyby', 0.9, 300); setTimeout(() => playCustom('flyby', 0.7, 300), 450);
@@ -1058,16 +1058,20 @@ function playCustom(name, vol = 1, minGap = 0) {
   const base = SND[name]; if (!base || !A.enabled) return false;
   const now = performance.now(); if (minGap && now - (lastPlay[name] || 0) < minGap) return true; lastPlay[name] = now;
   if (time < duckUntil && !name.startsWith('vo-') && !name.startsWith('lancer-')) vol *= 0.45;   // keep the radio voices clear
-  const a = base.getPlayer(); a.volume = clamp(vol, 0, 1); a.play().catch(() => { });
+  const a = base.getPlayer(); a.volume = clamp(vol, 0, 1);
+  const start = SHOT_START[name] || 0;   // skip a slow fade-in so the sound lands on the same frame as the flash
+  if (start) { if (a.cut) a.offset = start; else { try { a.currentTime = start; } catch (e) { } } }
+  a.play().catch(() => { });
   const len = SHOT_LEN[name];
   if (len && base.duration > len) {
-    if (a.cut) a.cut(len, 0.05);
+    if (a.cut) a.cut(len, 0.03);
     else { const tok = a.__tok = (a.__tok || 0) + 1; setTimeout(() => { if (a.__tok === tok) a.pause(); }, (len + 0.03) * 1000); }
   }
   return true;
 }
 // rapid-fire sounds are trimmed to about as long as the flash on screen, so they don't pile up and ring on after the shots
-const SHOT_LEN = { 'blaster': 0.17, 'enemy-blaster': 0.3, 'turret-blaster': 0.34 };
+const SHOT_START = { 'blaster': 0.045 };
+const SHOT_LEN = { 'blaster': 0.1, 'enemy-blaster': 0.3, 'turret-blaster': 0.34 };
 let engineAudio = null;
 function startCustomEngine() {
   if (!SND.engine || engineAudio) return;
@@ -1368,21 +1372,21 @@ const boltGeo = new THREE.CylinderGeometry(0.17, 0.17, 1, 6); boltGeo.rotateX(Ma
 const pBoltMat = new THREE.MeshBasicMaterial({ color: C(16, 11, 9), fog: false });
 const boltSheathGeo = new THREE.CylinderGeometry(0.38, 0.3, 1.02, 8); boltSheathGeo.rotateX(Math.PI / 2);
 const pSheathMat = new THREE.MeshBasicMaterial({ color: C(9, 1.1, 0.6), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
-const eSheathMat = new THREE.MeshBasicMaterial({ color: C(0.8, 8, 1.2), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const eSheathMat = new THREE.MeshBasicMaterial({ color: C(0.35, 3.2, 0.5), transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
 const boltGlowGeo = new THREE.CylinderGeometry(0.95, 0.7, 1.12, 8); boltGlowGeo.rotateX(Math.PI / 2);
 const pGlowMat = new THREE.MeshBasicMaterial({ color: C(2, 0.18, 0.1), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
-const eGlowMat = new THREE.MeshBasicMaterial({ color: C(0.15, 1.6, 0.25), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const eGlowMat = new THREE.MeshBasicMaterial({ color: C(0.08, 0.7, 0.12), transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
 const boltLights = [0, 1, 2, 3].map(() => { const l = new THREE.PointLight(0xff3020, 0, 45, 2); scene.add(l); return l; });
 function updateBoltLights() {   // the nearest bolts cast colored light on the trench
   const near = bolts.filter(b => Math.abs(b.m.position.z - camera.position.z) < 320).sort((a, b) => a.m.position.distanceToSquared(camera.position) - b.m.position.distanceToSquared(camera.position));
-  boltLights.forEach((l, i) => { const b = near[i]; if (!b || lowQuality) { l.intensity = 0; return; } l.position.copy(b.m.position); l.color.set(b.enemy ? 0x40ff60 : 0xff3020); l.intensity = b.enemy ? 260 : 420; });
+  boltLights.forEach((l, i) => { const b = near[i]; if (!b || lowQuality) { l.intensity = 0; return; } l.position.copy(b.m.position); l.color.set(b.enemy ? 0x40ff60 : 0xff3020); l.intensity = b.enemy ? 90 : 420; });
 }
-const eBoltMat = new THREE.MeshBasicMaterial({ color: C(10, 16, 10), fog: false });
+const eBoltMat = new THREE.MeshBasicMaterial({ color: C(3.5, 6, 3.5), fog: false });
 const bolts = [];
 function fireBolt(from, vel, enemy) {
   const m = new THREE.Mesh(boltGeo, enemy ? eBoltMat : pBoltMat);
   m.add(new THREE.Mesh(boltGlowGeo, enemy ? eGlowMat : pGlowMat)); m.add(new THREE.Mesh(boltSheathGeo, enemy ? eSheathMat : pSheathMat));
-  m.position.copy(from); m.scale.set(1, 1, enemy ? 17 : 24); m.quaternion.setFromUnitVectors(ZAXIS, tmpV.copy(vel).normalize());
+  m.position.copy(from); if (enemy) m.scale.set(0.55, 0.55, 10); else m.scale.set(1, 1, 24); m.quaternion.setFromUnitVectors(ZAXIS, tmpV.copy(vel).normalize());
   const b = { m, vel: vel.clone(), life: enemy ? 3 : 1.2, enemy, prev: from.clone(), whoosh: false }; scene.add(m); bolts.push(b); return b;
 }
 const shipPos = new V3();
@@ -1391,7 +1395,7 @@ function updateBolts(dt) {
   for (let i = bolts.length - 1; i >= 0; i--) {
     const b = bolts[i], p = b.m.position;
     b.prev.copy(p); p.addScaledVector(b.vel, dt); b.life -= dt;
-    if (b.m.children[0]) b.m.children[0].visible = p.distanceToSquared(camera.position) > 900;
+    if (b.m.children[0]) b.m.children[0].visible = p.distanceToSquared(camera.position) > (b.enemy ? 3600 : 900);
     let dead = b.life <= 0;
     if (b.wing) {   // wingman fire: only hits what it was aimed at
       const t = b.wing;
@@ -1551,6 +1555,9 @@ addEventListener('keydown', e => {
   if (k === 't' || k === 'escape') { showTitle(true); return; }
   if (titleVisible) return;
   keys[k] = true;
+  if (state.fa && state.fa.stage === 2 && !state.autopilotOn && !paused && !e.repeat) {   // final shot: any key at all fires
+    e.preventDefault(); markInput(); tryTorpedo(); return;
+  }
   if (k === ' ') { e.preventDefault(); state.firing = true; markInput(); tryTorpedo(); }
   if (DIR_KEYS[k]) { e.preventDefault(); markInput(); if (!e.repeat && !state.autopilotOn) { if (state.qteActive) resolveQTE(DIR_KEYS[k]); else faKey(DIR_KEYS[k]); } }
   if (k === 'm') { A.musicOn = !A.musicOn; updateMusicTrack(); playCustom('button', 0.5); }
@@ -2492,9 +2499,23 @@ function drawScreens() {
   gaugeTex.needsUpdate = true;
 }
 
+// the four keys laid out the way they sit on the keyboard (W on top, A S D below), with the one to press lit up
+function drawKeyDiamond(g, cx, cy, u, want) {
+  const k = 56 * u, sp = 62 * u, pos = { up: [0, -sp], left: [-sp, 0], down: [0, sp], right: [sp, 0] };
+  g.fillStyle = 'rgba(0,0,0,0.5)'; g.beginPath(); g.arc(cx, cy, sp + k * 0.95, 0, Math.PI * 2); g.fill();
+  for (const d of ['up', 'left', 'down', 'right']) {
+    const [dx, dy] = pos[d], on = d === want, sc = on ? 1.1 + Math.sin(time * 16) * 0.07 : 1;
+    g.save(); g.translate(cx + dx, cy + dy); g.scale(sc, sc);
+    g.fillStyle = on ? 'rgba(255,210,122,0.95)' : 'rgba(20,20,26,0.85)'; g.fillRect(-k / 2, -k / 2, k, k);
+    g.strokeStyle = on ? '#fff3d0' : 'rgba(255,255,255,0.3)'; g.lineWidth = (on ? 4 : 2) * u; g.strokeRect(-k / 2, -k / 2, k, k);
+    g.textAlign = 'center'; g.fillStyle = on ? '#1a1206' : 'rgba(255,255,255,0.4)';
+    g.font = font2(34, 'Orbitron', u); g.fillText(vrOn ? FA_ARROW[d] : FA_KEY[d], 0, 6 * u);
+    g.font = font2(14, 'Orbitron', u); g.fillText(FA_ARROW[d], 0, 26 * u); g.restore();
+  }
+}
 function drawFA(g, W, H, u) {   // stage 1: the key sequence to break the enemy lock
   const f = state.fa; if (!f || !(f.stage === 1 || (f.stage === 1.5 && time - f.doneT < 1.2))) return;
-  const cx = W / 2, cy = H * 0.33, n = f.seq.length, bs = 104 * u, gap = 26 * u, x0 = cx - (n * bs + (n - 1) * gap) / 2;
+  const cx = W / 2 - (f.stage === 1 && !vrOn ? 120 * u : 0), cy = H * 0.33, n = f.seq.length, bs = 104 * u, gap = 26 * u, x0 = cx - (n * bs + (n - 1) * gap) / 2;
   g.textAlign = 'center';
   g.fillStyle = 'rgba(0,0,0,0.5)'; g.fillRect(x0 - 30 * u, cy - 120 * u, n * bs + (n - 1) * gap + 60 * u, 270 * u);
   g.font = font2(40, 'Orbitron', u); g.fillStyle = f.stage !== 1 ? (f.res.every(Boolean) ? '#5fe39a' : '#ff4a3a') : Math.sin(time * 14) > 0 ? '#ff4a3a' : '#ffd27a';
@@ -2509,6 +2530,7 @@ function drawFA(g, W, H, u) {   // stage 1: the key sequence to break the enemy 
     g.fillStyle = col; g.font = font2(54, 'Orbitron', u); g.fillText(vrOn ? FA_ARROW[f.seq[i]] : FA_KEY[f.seq[i]], 0, 14 * u);
     g.font = font2(22, 'Orbitron', u); g.fillText(FA_ARROW[f.seq[i]], 0, 42 * u); g.restore();
   }
+  if (f.stage === 1 && !vrOn) drawKeyDiamond(g, x0 + n * bs + (n - 1) * gap + 30 * u + 125 * u, cy + 10 * u, u, f.seq[f.idx]);
   if (f.stage === 1) {
     const left = clamp(1 - (time - f.t0) / f.limit, 0, 1), bw = n * bs + (n - 1) * gap, by = cy + bs / 2 + 34 * u;
     g.fillStyle = 'rgba(255,255,255,0.15)'; g.fillRect(x0, by, bw, 10 * u);
@@ -2684,7 +2706,7 @@ function drawHUD() {
         g.strokeStyle = AMB; g.lineWidth = 2 * u; g.strokeRect(bx, by, bw, bh);
         g.fillStyle = '#fff'; g.shadowColor = '#fff'; g.shadowBlur = 12 * u; g.fillRect(bx + fa.nx * bw - 3 * u, by - 8 * u, 6 * u, bh + 16 * u); g.shadowBlur = 0;
         g.font = font(22, 'Orbitron'); g.fillStyle = state.inRange ? '#ffd27a' : AMB;
-        const tip = fa.stage === 3 ? '' : state.autopilotOn ? 'AUTOPILOT AIMING…' : time < fa.lock ? 'RELOADING…' : (Math.sin(time * 12) > -0.3 ? (vrOn ? 'PULL THE TRIGGER IN THE GREEN!' : 'PRESS SPACE / CLICK IN THE GREEN!') : '');
+        const tip = fa.stage === 3 ? '' : state.autopilotOn ? 'AUTOPILOT AIMING…' : time < fa.lock ? 'RELOADING…' : (Math.sin(time * 12) > -0.3 ? (vrOn ? 'PULL THE TRIGGER IN THE GREEN!' : 'PRESS ANY KEY IN THE GREEN!') : '');
         g.fillText(tip, vx, by + bh + 34 * u);
       } else {
         const msg = state.torpFired ? 'TORPEDOES AWAY' : 'CLOSING ON TARGET…';
