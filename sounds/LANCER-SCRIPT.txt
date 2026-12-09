@@ -1,0 +1,36 @@
+LANCER SQUADRON VOICE SCRIPT
+Save each recording in this folder as the file name shown (.wav or .mp3).
+
+PLAYS NOW (no movie clip covers these)
+lancer-01  LANCER LEADER  0:01  All wings, this is Lancer Leader. Battle station dead ahead. Begin your attack run.
+lancer-02  LANCER TWO     0:08  Heavy flak over the surface! Stay low and keep your speed up.
+lancer-04  LANCER TWO     0:21  Gun towers on the rim! Knock them out before they get your range.
+lancer-05  LANCER LEADER  0:48  Structures ahead. Watch the crossbeams and fly through the gaps.
+lancer-07  LANCER LEADER  1:48  Hold steady, Five. Don't let them rattle you.
+lancer-09  LANCER LEADER  when shields drop below 25%   Five, your deflectors are failing. Stay with me!
+lancer-10  LANCER TWO     first time you crash          Five, you clipped it! Watch the structures!
+lancer-13  LANCER FIVE    torpedo launch                Torpedoes away!
+lancer-14  LANCER LEADER  torpedoes hit                 Direct hit! Pull up, Five! Get clear before she blows!
+
+BACKUP LINES (play only if the movie clip for that moment is removed)
+lancer-03  LANCER LEADER  0:13  Lancer Five, you're in the trench. The exhaust port is twenty kilometers ahead.   (vo-stay-sharp)
+lancer-06  LANCER TWO     1:16  Interceptors coming straight down the trench! Head-on!                            (vo-watch-fighters)
+lancer-08  LANCER TWO     2:12  Their defenses are thinning out. You've got a clear run to the target.            (vo-guns-stopped)
+lancer-11  LANCER LEADER  targeting run starts   Switching to targeting computer. Wait for the range... steady...  (vo-use-force)
+lancer-12  TARGETING      target in range        Target in range. Fire torpedoes.                                  (vo-trust-me)
+lancer-15  LANCER TWO     station explodes       She's gone! Incredible shot, Lancer Five!                         (vo-we-did-it)
+lancer-16  LANCER LEADER  end of mission         All wings, regroup. Great work today. Let's go home.              (vo-blow-thing)
+
+FINAL ATTACK LINES (new)
+lancer-17  LANCER LEADER  enemy lock warning (final run starts)   They've got a lock on you, Five! Shake them loose!
+lancer-18  LANCER TWO     your torpedo shot misses               Missed! They hit the surface! Line it up again, Five!
+lancer-19  LANCER LEADER  you run out of time to fire            I've got it, Five! Firing now!
+
+WINGMAN LINES (new, opening minute)
+lancer-20  LANCER THREE   0:17  Three here. I'm on your wing, Five. Let's light 'em up.
+lancer-21  LANCER LEADER  0:25  Big gun on the right rim! Take it out, Five!
+lancer-22  LANCER THREE   0:33  Gantry overhead! I'll bring it down. Watch yourself, Five!
+lancer-23  LANCER THREE   0:45  I'm hit! I can't hold it!
+lancer-24  LANCER LEADER  0:49  We lost Three! Keep your eyes forward, Five.
+lancer-25  LANCER LEADER  0:56  Five, I'm pulling up to draw their fire. The trench is yours!
+(lancer-05 "Structures ahead..." now plays at 0:43)

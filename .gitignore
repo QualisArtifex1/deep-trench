@@ -1,0 +1,7 @@
+# Audio stays on this computer: the movie clips, soundtrack and sound pack are copyrighted.
+# The game falls back to its built-in sounds and computer voice when these are missing.
+sounds/*.wav
+sounds/*.mp3
+sounds/*.m4a
+sounds/*.ogg
+.DS_Store
