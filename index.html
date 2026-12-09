@@ -102,6 +102,8 @@ const HEADSET = /OculusBrowser|Quest|Pico|Wolvic|VisionOS/i.test(navigator.userA
 const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: HEADSET, powerPreference: 'high-performance', logarithmicDepthBuffer: !HEADSET });
 renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local');
 let pixelRatio = Math.min(devicePixelRatio, 1.5), lowQuality = false, vrOn = false, vrSim = false;
+const slowmo = { k: 1, until: 0, to: 1 };   // time scale for slow-motion moments (real-time based)
+function slowMo(k, secs) { slowmo.to = k; slowmo.until = performance.now() + secs * 1000; }
 renderer.setPixelRatio(pixelRatio);
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -283,9 +285,10 @@ planet.rotation.z = 0.35; scene.add(planet);
 const planetGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: C(0.35, 0.6, 1.1), blending: THREE.AdditiveBlending, depthWrite: false, fog: false, transparent: true }));
 planetGlow.scale.setScalar(4300); scene.add(planetGlow);
 
-const DN = 260, dustArr = new Float32Array(DN * 6), dustPts = [];
-const dustGeo = new THREE.BufferGeometry(); dustGeo.setAttribute('position', new THREE.BufferAttribute(dustArr, 3));
-const dust = new THREE.LineSegments(dustGeo, new THREE.LineBasicMaterial({ color: 0x9fb0c8, transparent: true, opacity: 0.5 }));
+// speed streaks: dust and grit whipping past the canopy; bright head, fading tail, longer the closer it passes
+const DN = 420, dustArr = new Float32Array(DN * 6), dustCol = new Float32Array(DN * 6), dustPts = [];
+const dustGeo = new THREE.BufferGeometry(); dustGeo.setAttribute('position', new THREE.BufferAttribute(dustArr, 3)); dustGeo.setAttribute('color', new THREE.BufferAttribute(dustCol, 3));
+const dust = new THREE.LineSegments(dustGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
 dust.frustumCulled = false; scene.add(dust);
 for (let i = 0; i < DN; i++) dustPts.push(new V3(rand(-60, 60), rand(-40, 40), rand(-450, 0)));
 
@@ -303,6 +306,9 @@ const chunks = [], obstacles = [], turrets = [], drones = [];
 let lastObsZ = 1e9;
 const zAt = t => -SPEED * (t - INTRO);   // where the ship is at a given mission time
 const FALL_T = 40, FLAK_T = 33, RESERVED_Z = [zAt(FALL_T)];
+// raider attacks [time, ships]: the gun towers stand down for these stretches so you can focus on the fighters
+const RAIDER_WAVES = [[66, 2], [92, 1], [118, 2]], RAID_LEN = 13;
+const raidZone = z => RAIDER_WAVES.some(([t]) => z <= zAt(t - 1) && z >= zAt(t + RAID_LEN));
 function makeChunk() {
   const g = new THREE.Group();
   for (const geo of [floorGeo, wallGeoL, wallGeoR, surfGeoL, surfGeoR]) { const m = new THREE.Mesh(geo, hullMat); m.receiveShadow = true; m.castShadow = geo === wallGeoL || geo === wallGeoR; g.add(m); }
@@ -361,6 +367,7 @@ function fillChunk(ch) {
   const nT = p < 0.04 ? 0 : p < 0.3 ? (r < 0.7 ? 1 : 2) : p < 0.86 ? (r < 0.5 ? 1 : r < 0.75 ? 2 : 0) : (r < 0.35 ? 1 : 0);
   for (let k = 0; k < nT; k++) {
     const z = ch.z - rand(15, CH - 15), s = pick([-1, 1]);
+    if (raidZone(z)) continue;
     if (Math.random() < 0.55) ch.turrets.push(spawnTurret(s * (HW + 3.5), TD, z, 'top'));
     else ch.turrets.push(spawnTurret(s * HW, rand(14, 44), z, s < 0 ? 'L' : 'R'));
   }
@@ -521,6 +528,97 @@ function spawnDrone(z, x0, y0) {
   drones.push({ g, alive: true, x0, y0, ph: rand(0, 6), cool: rand(0.5, 1.2) });
 }
 
+function updateSpeedFX() {
+  const ph = state.phase;
+  speedFX.uniforms.amt.value = vrOn || lowQuality ? 0 : (ph === 'trench' ? 0.03 : ph === 'escape' ? 0.06 : ph === 'intro' ? 0.012 : 0) * (state.torpCamOn ? 0.3 : 1);
+  speedFX.uniforms.time.value = time % 100; speedFX.uniforms.aspect.value = camera.aspect;
+  const H = speedFX.uniforms.heat.value; let n = 0;
+  const addHeat = (obj, local, scale) => {
+    if (n >= HEATN) return; const w = obj.localToWorld(tmpV.copy(local)), d = w.distanceTo(camera.position);
+    if (d > 260) return; w.project(camera); if (w.z > 1 || Math.abs(w.x) > 1.1 || Math.abs(w.y) > 1.1) return;
+    H[n++].set(w.x * 0.5 + 0.5, w.y * 0.5 + 0.5, clamp(scale * 3.2 / d, 0.008, 0.05), clamp(0.12 / d, 0.0004, 0.0016));
+  };
+  if (!vrOn && ph !== 'finale') {
+    for (const w of wings) if (w.g.visible) for (const s of [-1, 1]) addHeat(w.g, tmpV3.set(s * 2.1, -0.1, 5), 1);
+    for (const r of raiders) if (r.g.visible) for (const s of [-1, 1]) addHeat(r.g, tmpV3.set(s * 1.4, 0.15, 5.6), 1);
+  }
+  for (let i = n; i < HEATN; i++) H[i].set(0, 0, 0, 0);
+  engineGlowMat.opacity = 0.8 + Math.random() * 0.2;
+}
+
+// ============================================================ raiders: enemy fighters that drop in ahead of you (original design)
+const raiders = [];
+const raiderGlowMat = new THREE.SpriteMaterial({ map: glowTex, color: C(0.4, 1.6, 0.6), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+const raiderGeo = { body: new THREE.BoxGeometry(1.7, 1.1, 8.5), nose: new THREE.ConeGeometry(0.95, 3.4, 6), wing: new THREE.BoxGeometry(6.4, 0.22, 2.2), fin: new THREE.BoxGeometry(0.25, 2.4, 2.4), eng: new THREE.CylinderGeometry(0.55, 0.65, 2.6, 10), ring: new THREE.CircleGeometry(0.5, 12) };
+Object.values(raiderGeo).forEach(g => g.userData.shared = true);
+const raiderRingMat = new THREE.MeshBasicMaterial({ color: C(0.5, 1.8, 0.7) });
+const raiderHull = new THREE.MeshStandardMaterial({ color: 0x5a6068, roughness: 0.35, metalness: 0.75, map: panelTex, envMapIntensity: 1.8, emissive: 0x1c2024 });
+const raiderStripe = new THREE.MeshStandardMaterial({ color: 0x3f8a4c, roughness: 0.5, metalness: 0.2, emissive: 0x0f3518 });
+const raiderStripeGeo = new THREE.BoxGeometry(4.2, 0.25, 0.3); raiderStripeGeo.userData.shared = true;
+function makeRaider() {
+  const g = new THREE.Group(), add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; g.add(m); return m; };
+  add(raiderGeo.body, raiderHull, 0, 0, 0);
+  const n = add(raiderGeo.nose, raiderHull, 0, 0, -5.9); n.rotation.x = -Math.PI / 2;
+  const glow = [];
+  for (const s of [-1, 1]) {
+    const w = add(raiderGeo.wing, raiderHull, s * 3.6, -0.35, 0.9); w.rotation.set(0, s * -0.38, s * -0.32);   // forward-swept, drooping wings
+    const st = add(raiderStripeGeo, raiderStripe, s * 3.9, -0.3, 1.9); st.rotation.set(0, s * -0.38, s * -0.32);   // green enemy markings on the trailing edges
+    const f = add(raiderGeo.fin, droneWingMat, s * 6.4, -1.4, -0.4); f.rotation.z = s * 0.3;
+    const e = add(raiderGeo.eng, droneMat, s * 1.4, 0.15, 3.2); e.rotation.x = Math.PI / 2;
+    const r = add(raiderGeo.ring, raiderRingMat, s * 1.4, 0.15, 4.52);
+    const sp = new THREE.Sprite(raiderGlowMat); sp.position.set(s * 1.4, 0.15, 4.9); sp.scale.setScalar(1.5); g.add(sp); glow.push(sp);
+  }
+  g.scale.setScalar(1.8); world.add(g); return { g, glow };
+}
+function spawnRaiders(n) {
+  for (let i = 0; i < n; i++) {
+    const side = n === 1 ? pick([-1, 1]) : (i ? 1 : -1), r = makeRaider();
+    raiders.push({ ...r, alive: true, hp: 3, t: -i * 0.6, side, tx: side * rand(5, 9), ty: rand(30, 40), D: rand(78, 100) + i * 24, ph: rand(0, 6), cool: rand(1.6, 2.4), hold: rand(9, 11) });
+    r.g.position.set(rig.x + side * 30, rig.y + 34, rig.z + 50); r.g.visible = false;
+  }
+  playCustom('flyby', 0.9, 300); setTimeout(() => playCustom('flyby', 0.7, 300), 450);
+  state.popup = { text: n > 1 ? 'RAIDERS AHEAD' : 'RAIDER AHEAD', t0: time };
+}
+function killRaider(r) {
+  r.alive = false; explode(r.g.position, 1.9, { silent: !!SND.explosion }); playCustom('explosion', 0.9, 60);
+  spawnDebris(r.g.position, 10, 40, 1.2, tmpV.set(0, 0, -SPEED));
+  world.remove(r.g); removeFrom(raiders, r);
+  state.score += 400; state.droneKills++; state.popup = { text: 'RAIDER DOWN +400', t0: time };
+  if (!raiders.length) setTimeout(() => playCustom('droid', 0.5), 700);
+}
+function updateRaiders(dt) {
+  while (state.raidIdx < RAIDER_WAVES.length && state.t >= RAIDER_WAVES[state.raidIdx][0] && state.phase === 'trench') spawnRaiders(RAIDER_WAVES[state.raidIdx++][1]);
+  for (let i = raiders.length - 1; i >= 0; i--) {
+    const r = raiders[i], g = r.g; r.t += dt;
+    if (r.t < 0) continue; g.visible = true;
+    const leaving = r.t > r.hold || state.phase !== 'trench' || state.final;
+    if (leaving && !r.leaveT) r.leaveT = r.t;
+    // where it wants to be, relative to you: sweeping in over your canopy, then holding station ahead and jinking
+    const u = clamp(r.t / 2.4, 0, 1), e = u * u * (3 - 2 * u);
+    let x = lerp(rig.x + r.side * 30, r.tx + Math.sin(time * 1.1 + r.ph) * 6, e);
+    let y = lerp(rig.y + 34, r.ty + Math.cos(time * 0.9 + r.ph) * 4, e);
+    let z = rig.z + lerp(50, -r.D + Math.sin(time * 0.7 + r.ph) * 12, e);
+    for (const o of obstacles) if (Math.abs(o.z - z) < 45) { x = (o.safe.x0 + o.safe.x1) / 2; y = (o.safe.y0 + o.safe.y1) / 2; }   // thread the gaps like you do
+    if (r.leaveT) { const k = r.t - r.leaveT; y += k * k * 14; z -= k * k * 60; if (k > 3) { world.remove(g); raiders.splice(i, 1); continue; } }
+    const px = g.position.x;
+    g.position.x = lerp(g.position.x, x, damp(r.t < 2.4 ? 30 : 4, dt)); g.position.y = lerp(g.position.y, y, damp(r.t < 2.4 ? 30 : 4, dt)); g.position.z = z;
+    g.rotation.set(r.leaveT ? -0.4 : 0, 0, clamp(-(g.position.x - px) / Math.max(dt, 1e-3) * 0.025, -0.8, 0.8) + (1 - e) * r.side * 0.7);
+    const flick = 0.85 + Math.random() * 0.3; r.glow.forEach(sp => sp.scale.setScalar(1.5 * flick));
+    // tail guns fire back at you
+    r.cool -= dt;
+    if (r.cool <= 0 && e > 0.95 && !r.leaveT && state.phase === 'trench') {
+      r.cool = rand(1.3, 2.3);
+      // it flies with you, so it aims straight at where you are (plus its own forward speed on the bolt)
+      const from = g.position.clone().add(tmpV.set(0, -0.6, 6));
+      const pred = new V3(rig.x + rig.vx * 0.2 + rand(-5, 5), rig.y + rig.vy * 0.2 + rand(-4, 4), rig.z);
+      fireBolt(from, pred.sub(from).normalize().multiplyScalar(480).add(tmpV2.set(0, 0, -SPEED)), true);
+      spawnPart(from, tmpV.set(0, 0, -SPEED), 0.08, 1, 4, glowTex, C(1, 6, 1), true);
+      if (!playCustom('enemy-blaster', 0.4, 120)) A.laser(clamp((g.position.x - rig.x) / 30, -1, 1), true, 0.6);
+    }
+  }
+}
+function hitRaider(r, p) { r.hp--; sparks(p); state.hits++; if (r.hp > 0) { playCustom('hit-3', 0.35, 90); addGlint(0.1, 1, 0.6, 0.3); } else killRaider(r); }
+
 // ============================================================ exhaust port & trench end
 const portGlowMat = new THREE.MeshBasicMaterial({ color: C(2.5, 0.9, 0.3) });
 (function buildPort() {
@@ -555,6 +653,10 @@ const fireball = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color
 fireball.visible = false; finale.add(fireball);
 const shock = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: ringTex, color: C(5, 3, 1.8), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: false }));
 shock.rotation.set(-Math.PI / 2 + 0.7, 0, 0.1); shock.visible = false; finale.add(shock);
+const shock2 = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: ringTex, color: C(1.6, 2.6, 6), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: false }));
+shock2.rotation.set(-Math.PI / 2 + 0.95, 0.25, -0.2); shock2.visible = false; finale.add(shock2);
+const shockGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: C(3, 2.2, 1.6), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
+shockGlow.visible = false; finale.add(shockGlow);
 
 // ============================================================ cockpit (original starfighter)
 const cockpit = new THREE.Group(); camera.add(cockpit);
@@ -616,6 +718,39 @@ for (const s of [-1, 1]) {
   const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.35, 10), cockDark); tip.rotation.x = Math.PI / 2; tip.position.set(s * 3.6, -1.2, -6.0); cockpit.add(tip);
   const mk = new THREE.Object3D(); mk.position.set(s * 3.6, -1.2, -6.3); cockpit.add(mk); cannonTips.push(mk);
 }
+// canopy glass: faint scratches and smudges that catch the light of explosions and laser fire
+const glassTex = (() => {
+  const c = makeCanvas(1024, 768), g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 1024, 768);
+  for (let i = 0; i < 22; i++) {   // smudges and fingerprints
+    const x = rand(0, 1024), y = rand(0, 768), r = rand(30, 140), gr = g.createRadialGradient(x, y, 0, x, y, r);
+    gr.addColorStop(0, `rgba(255,255,255,${rand(0.05, 0.14)})`); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  g.lineCap = 'round';
+  for (let i = 0; i < 260; i++) {   // fine scratches, mostly sweeping in one direction like old wiper marks
+    const x = rand(0, 1024), y = rand(0, 768), a = rand(-0.5, 0.5) + (Math.random() < 0.3 ? 1.4 : 0), l = Math.pow(Math.random(), 2) * 160 + 8;
+    g.strokeStyle = `rgba(255,255,255,${rand(0.12, 0.5)})`; g.lineWidth = rand(0.4, 1.4);
+    g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * l * 0.5 + rand(-6, 6), y + Math.sin(a) * l * 0.5 + rand(-6, 6), x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+  }
+  for (let i = 0; i < 3; i++) {   // a couple of deeper chips
+    const x = rand(100, 924), y = rand(80, 690); g.strokeStyle = 'rgba(255,255,255,0.6)'; g.lineWidth = 1;
+    for (let k = 0; k < 6; k++) { const a = rand(0, 6.3), l = rand(4, 18); g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke(); }
+  }
+  const e = g.createLinearGradient(0, 0, 0, 768); e.addColorStop(0, 'rgba(255,255,255,0.12)'); e.addColorStop(0.12, 'rgba(255,255,255,0)'); e.addColorStop(0.85, 'rgba(255,255,255,0)'); e.addColorStop(1, 'rgba(255,255,255,0.16)');
+  g.fillStyle = e; g.fillRect(0, 0, 1024, 768);   // grime along the frame edges
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const glassMat = new THREE.MeshBasicMaterial({ map: glassTex, color: new THREE.Color(0.5, 0.55, 0.65), transparent: true, opacity: 0.25, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide });
+const glassFront = new THREE.Mesh(new THREE.PlaneGeometry(1.86, 1.26), glassMat); glassFront.position.set(0, 0.05, -1.07); glassFront.renderOrder = 5; cockpit.add(glassFront);
+const glassTop = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 1.55), glassMat); glassTop.position.set(0, 0.8, -0.34); glassTop.rotation.x = Math.PI / 2 - 0.17; glassTop.renderOrder = 5; cockpit.add(glassTop);
+const glint = { v: 0, col: new THREE.Color(1, 0.6, 0.3) };
+function addGlint(v, r, g, b) { if (v > glint.v * 0.6) glint.col.setRGB(r, g, b); glint.v = Math.min(2, glint.v + v); }
+function updateGlass(dt) {
+  glint.v *= Math.exp(-4 * dt);
+  const lit = 0.06 + glint.v * 0.45 + gunLight.intensity * 0.004 + state.white * 0.2 + state.dmg * 0.2;
+  glassMat.opacity = Math.min(0.5, lit);
+  glassMat.color.setRGB(0.45, 0.5, 0.6).lerp(glint.col, clamp(glint.v, 0, 1));
+}
 const cockFill = new THREE.PointLight(0x88aaff, 0.6, 2.5, 2); cockFill.position.set(0, -0.3, -0.5); camera.add(cockFill);
 const gunLight = new THREE.PointLight(0xff3020, 0, 12, 2); gunLight.position.set(0, -1, -4); camera.add(gunLight);
 function layoutCockpit() {
@@ -628,6 +763,29 @@ const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.85, 0.55, 0.8); bloom.enabled = !OFF.includes('bloom');
 composer.addPass(bloom);
+const HEATN = 6;
+const speedFX = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, amt: { value: 0 }, time: { value: 0 }, aspect: { value: 1 }, heat: { value: Array.from({ length: HEATN }, () => new THREE.Vector4()) } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float amt, time, aspect; uniform vec4 heat[${HEATN}]; varying vec2 vUv;
+    void main(){
+      vec2 uv = vUv;
+      // heat shimmer: wobble the picture inside small zones behind the engines
+      for (int i = 0; i < ${HEATN}; i++) {
+        vec4 h = heat[i]; if (h.z <= 0.0) continue;
+        vec2 d = (uv - h.xy) * vec2(aspect, 1.0); float f = 1.0 - smoothstep(0.0, h.z, length(d));
+        uv += vec2(sin(uv.y * 160.0 + time * 23.0), cos(uv.x * 140.0 - time * 19.0)) * f * h.w;
+      }
+      // zoom blur that only touches the edges of the screen (the trench walls), not the middle
+      vec2 c = uv - 0.5; float m = smoothstep(0.18, 0.7, length(c)) * amt;
+      vec3 col = texture2D(tDiffuse, uv).rgb;
+      if (m > 0.0005) { for (int k = 1; k <= 5; k++) col += texture2D(tDiffuse, uv - c * m * float(k) * 0.2).rgb; col /= 6.0; }
+      gl_FragColor = vec4(col, 1.0);
+    }`
+});
+speedFX.enabled = !OFF.includes('blur');
+composer.addPass(speedFX);
 const grade = new ShaderPass({
   uniforms: { tDiffuse: { value: null }, time: { value: 0 }, flash: { value: 0 }, dmg: { value: 0 } },
   vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
@@ -661,7 +819,7 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 // ============================================================ your own sound files (optional)
-// Put audio files in a "sounds" folder next to this page using these names (.mp3, .wav or .ogg).
+// Put audio files in a "sounds" folder next to this page using these names (.mp3, .wav, .ogg or .m4a).
 // Any file that's missing falls back to the built-in synthesized sound.
 const SND_NAMES = [...Array.from({ length: 25 }, (_, i) => 'lancer-' + String(i + 1).padStart(2, '0')), 'music', 'blaster', 'enemy-blaster', 'turret-blaster', 'turret-blaster-multi', 'engine', 'flyby', 'explosion', 'explosion-2', 'big-explosion', 'torpedo',
   'hit-1', 'hit-2', 'hit-3', 'alert', 'button', 'control', 'heartbeat', 'droid', 'droid-hit',
@@ -671,12 +829,80 @@ const SND = {};
 // Browsers allow only ~75 audio players per page, so each sound gets a small reusable pool of players.
 const POOL = { 'blaster': 5, 'enemy-blaster': 3, 'turret-blaster': 3, 'turret-blaster-multi': 2, 'explosion': 3, 'explosion-2': 3, 'flyby': 3,
   'hit-1': 2, 'hit-2': 2, 'hit-3': 2, 'alert': 2, 'button': 2, 'control': 2, 'droid': 2 };
-function makeSound(url, duration, size) {
-  return { url, duration, size, pool: [], i: 0,
-    cloneNode() {   // hands out the next player in the pool, rewound and reset
+// Samples in the same AudioContext as the synthesized sounds share the launch click's audio permission.
+class SamplePlayer {
+  constructor(buffer) {
+    this.buffer = buffer;
+    this.ctx = A.ctx;
+    this.gain = this.ctx.createGain();
+    this.gain.connect(this.ctx.destination);
+    this.source = null;
+    this.loop = false;
+    this.offset = 0;
+    this.rate = 1;
+  }
+  get paused() { return this.source === null; }
+  get volume() { return this.gain.gain.value; }
+  set volume(value) { const g = this.gain.gain; g.cancelScheduledValues(0); g.setValueAtTime(value, this.ctx.currentTime); }
+  cut(after, fade) {   // fade this shot out early so it matches what's on screen
+    if (!this.source) return;
+    const t = this.ctx.currentTime + after, g = this.gain.gain;
+    g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(0, t + fade); this.source.stop(t + fade + 0.01);
+  }
+  set playbackRate(value) {
+    if (this.rate === value) return;
+    if (this.source) {
+      this.savePosition();
+      this.source.playbackRate.value = value;
+    }
+    this.rate = value;
+  }
+  savePosition() {
+    const now = this.ctx.currentTime;
+    this.offset = (this.offset + (now - this.startedAt) * this.rate) % this.buffer.duration;
+    this.startedAt = now;
+  }
+  async play() {
+    if (this.source) return;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.buffer;
+    source.loop = this.loop;
+    source.playbackRate.value = this.rate;
+    source.connect(this.gain);
+    source.onended = () => {
+      source.disconnect();
+      if (this.source !== source) return;
+      this.source = null;
+      this.offset = 0;
+    };
+    this.startedAt = this.ctx.currentTime;
+    source.start(0, this.offset);
+    this.source = source;
+  }
+  pause() {
+    if (!this.source) return;
+    this.savePosition();
+    try { this.source.stop(); } catch (e) { }
+    this.source = null;
+  }
+  rewind() { this.offset = 0; }
+}
+
+function makeSound(url, duration, size, buffer = null, prefill = false) {
+  const pool = [];
+  if (!buffer && prefill) for (let k = 0; k < size; k++) { const a = new Audio(url); a.preload = 'auto'; a.load(); pool.push(a); }
+  return { duration, pool, i: 0,
+    getPlayer() {
       let a;
-      if (this.pool.length < this.size) { a = new Audio(url); a.preload = 'auto'; this.pool.push(a); }
-      else { a = this.pool[this.i]; this.i = (this.i + 1) % this.size; a.pause(); try { a.currentTime = 0; } catch (e) { } }
+      if (this.pool.length < size) {
+        a = buffer ? new SamplePlayer(buffer) : new Audio(url);
+        if (!buffer) a.preload = 'auto';
+        this.pool.push(a);
+      } else {
+        a = this.pool[this.i]; this.i = (this.i + 1) % size; a.pause();
+        if (buffer) a.rewind();
+        else { try { a.currentTime = 0; } catch (e) { } }
+      }
       a.loop = false; a.playbackRate = 1; a.volume = 1; return a;
     } };
 }
@@ -684,20 +910,32 @@ async function loadCustomSounds() {
   // your sound pack loads first; optional recordings (lancer-NN) last, so a missing recording never holds anything up
   const order = SND_NAMES.filter(n => !n.startsWith('lancer-')).concat(SND_NAMES.filter(n => n.startsWith('lancer-')));
   const jobs = order.map(name => ({ name, exts: name === 'music' ? ['mp3', 'wav', 'ogg', 'm4a'] : name.startsWith('lancer-') ? ['wav', 'mp3'] : ['wav', 'mp3', 'ogg', 'm4a'] }));
-  const probe = (url, wait) => new Promise(res => {   // does this file exist? (a temporary player, released right after)
+  // fetch() cannot read file:// assets. Keep media elements for a page opened directly from disk.
+  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const decoder = location.protocol !== 'file:' && OfflineContext ? new OfflineContext(1, 1, 44100) : null;
+  const probe = (url, wait) => new Promise(res => {
     const a = new Audio(); a.preload = 'metadata'; let done = false;
     const fin = v => { if (done) return; done = true; clearTimeout(to); a.onloadedmetadata = a.onerror = null; a.removeAttribute('src'); a.load(); res(v); };
     const to = setTimeout(() => fin(null), wait);   // opened straight from the folder, a missing file can fail silently
     a.onloadedmetadata = () => fin(isFinite(a.duration) && a.duration > 0 ? a.duration : 3); a.onerror = () => fin(null);
     a.src = url;
   });
+  const decode = async (url, wait) => {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout?.(wait) });
+      if (response.ok) return await decoder.decodeAudioData(await response.arrayBuffer());
+    } catch (e) { /* Try the next supported extension. */ }
+    return null;
+  };
   let k = 0;
   const worker = async () => {
     while (k < jobs.length) {
       const j = jobs[k++];
       for (const ext of j.exts) {
-        const url = `sounds/${j.name}.${ext}`, d = await probe(url, j.name === 'music' ? 8000 : 2500);
-        if (d) { SND[j.name] = makeSound(url, d, POOL[j.name] || 1); break; }
+        const url = `sounds/${j.name}.${ext}`, wait = j.name === 'music' ? 15000 : 8000;
+        const buffer = decoder ? await decode(url, wait) : null;
+        const duration = decoder ? buffer?.duration : await probe(url, wait);
+        if (duration) { SND[j.name] = makeSound(url, duration, POOL[j.name] || 1, buffer, /blaster/.test(j.name)); break; }
       }
     }
   };
@@ -709,22 +947,36 @@ function playCustom(name, vol = 1, minGap = 0) {
   const base = SND[name]; if (!base || !A.enabled) return false;
   const now = performance.now(); if (minGap && now - (lastPlay[name] || 0) < minGap) return true; lastPlay[name] = now;
   if (time < duckUntil && !name.startsWith('vo-') && !name.startsWith('lancer-')) vol *= 0.45;   // keep the radio voices clear
-  const a = base.cloneNode(); a.volume = clamp(vol, 0, 1); a.play().catch(() => { }); return true;
+  const a = base.getPlayer(); a.volume = clamp(vol, 0, 1); a.play().catch(() => { });
+  const len = SHOT_LEN[name];
+  if (len && base.duration > len) {
+    if (a.cut) a.cut(len, 0.05);
+    else { const tok = a.__tok = (a.__tok || 0) + 1; setTimeout(() => { if (a.__tok === tok) a.pause(); }, (len + 0.03) * 1000); }
+  }
+  return true;
 }
+// rapid-fire sounds are trimmed to about as long as the flash on screen, so they don't pile up and ring on after the shots
+const SHOT_LEN = { 'blaster': 0.17, 'enemy-blaster': 0.3, 'turret-blaster': 0.34 };
 let engineAudio = null;
 function startCustomEngine() {
   if (!SND.engine || engineAudio) return;
-  engineAudio = SND.engine.cloneNode(); engineAudio.loop = true; engineAudio.volume = 0.5;
-  engineAudio.preservesPitch = false; engineAudio.play().catch(() => { });
+  engineAudio = SND.engine.getPlayer(); engineAudio.loop = true; engineAudio.volume = 0.5;
+  if (engineAudio instanceof HTMLMediaElement) engineAudio.preservesPitch = false;
+  engineAudio.play().catch(() => { });
 }
 
 // ============================================================ audio (synthesized fallbacks)
 const A = {
   ctx: null, enabled: false, musicOn: true, voiceOn: true,
+  unlock() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!this.ctx && AC) this.ctx = new AC();
+    this.ctx?.resume().catch(() => { });
+  },
   init() {
-    if (this.ctx) { this.ctx.resume(); return; }
-    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
-    const ctx = this.ctx = new AC();
+    this.unlock();
+    if (this.enabled || !this.ctx) return;
+    const ctx = this.ctx;
     const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.25; comp.connect(ctx.destination);
     this.master = ctx.createGain(); this.master.gain.value = 0.85; this.master.connect(comp);
     this.sfx = ctx.createGain(); this.sfx.gain.value = 0.9; this.sfx.connect(this.master);
@@ -985,6 +1237,7 @@ function explode(pos, size = 1, opts = {}) {
   if (!opts.noLight) { const l = expLights[expLightIdx++ % 3]; l.position.copy(pos); l.intensity = 40000 * Math.min(size, 1.3); }
   const dist = pos.distanceTo(camera.position);
   state.shake += size * 0.6 * clamp(1 - dist / 500, 0, 1);
+  addGlint(size * clamp(1 - dist / 700, 0, 1) * 0.9, 1, 0.55, 0.25);
   if (!opts.silent) A.explosion(size, clamp((pos.x - rig.x) / 40, -1, 1), clamp(1 - dist / 1400, 0, 1));
 }
 function sparks(pos, nrm) {
@@ -1027,6 +1280,7 @@ function updateBolts(dt) {
     } else if (!b.enemy) {
       for (const t of turrets) if (t.alive && segPointDist(b.prev, p, t.pos) < 5) { damageTurret(t, p); dead = true; break; }
       if (!dead) for (const d of drones) if (d.alive && segPointDist(b.prev, p, d.g.position) < 5.5) { killDrone(d); state.hits++; dead = true; break; }
+      if (!dead) for (const r of raiders) if (r.alive && r.t > (state.autopilotOn ? 5.5 : 0) && segPointDist(b.prev, p, r.g.position) < 6.5) { hitRaider(r, p.clone()); dead = true; break; }
       if (!dead && state.phase === 'trench') {
         if (p.y < 0 && Math.abs(p.x) < HW) { p.y = 0; sparks(p, tmpV3.set(0, 1, 0)); dead = true; }
         else if (Math.abs(p.x) > HW && p.y < TD) { p.x = Math.sign(p.x) * HW; sparks(p, tmpV3.set(-Math.sign(p.x), 0, 0)); dead = true; }
@@ -1036,7 +1290,7 @@ function updateBolts(dt) {
     } else {
       const d = segPointDist(b.prev, p, shipPos);
       if (d < 2.4 && state.phase === 'trench') { playerHit(3); dead = true; }
-      else if (d < 16 && !b.whoosh) { b.whoosh = true; A.whoosh(clamp((p.x - rig.x) / 12, -1, 1)); }
+      else if (d < 16 && !b.whoosh) { b.whoosh = true; A.whoosh(clamp((p.x - rig.x) / 12, -1, 1)); addGlint(0.35, 0.3, 1, 0.4); }
     }
     if (dead) { scene.remove(b.m); bolts.splice(i, 1); }
   }
@@ -1068,7 +1322,10 @@ const RADIO = [
   [42.6, 'LANCER LEADER', "Structures ahead. Watch the crossbeams and fly through the gaps."],
   [45.2, 'LANCER THREE', "I'm hit! I can't hold it!"],
   [49, 'LANCER LEADER', "We lost Three! Keep your eyes forward, Five."],
-  [56, 'LANCER LEADER', "Five, I'm pulling up to draw their fire. The trench is yours!"],
+  [57, 'LANCER LEADER', "Five, I'm pulling up to draw their fire. The trench is yours!"],
+  [92.2, 'LANCER TWO', "Another raider in front of you! Take it out!"],
+  [118.2, 'LANCER TWO', "Two more raiders up front! Clear them out!"],
+  [66.1, 'LANCER TWO', "Raiders dropping in on your nose, Five! Shoot them down!"],
   [76, 'LANCER TWO', "Interceptors coming straight down the trench! Head-on!"],
   [108, 'LANCER LEADER', "Hold steady, Five. Don't let them rattle you."],
   [132, 'LANCER TWO', "Their defenses are thinning out. You've got a clear run to the target."],
@@ -1107,21 +1364,21 @@ let voiceAudio = null, duckUntil = 0, heartAudio = null, musicAudio = null;
 const MUSIC_VOL = 0.22, MUSIC_DUCK = 0.045;   // background soundtrack volume, and while someone's talking
 function updateMusicTrack() {
   if (!SND.music || !A.enabled) return;
-  if (!musicAudio) { musicAudio = SND.music.cloneNode(); musicAudio.loop = true; musicAudio.volume = MUSIC_VOL; }
+  if (!musicAudio) { musicAudio = SND.music.getPlayer(); musicAudio.loop = true; musicAudio.volume = MUSIC_VOL; }
   const want = A.musicOn && !paused;
   if (want && musicAudio.paused) musicAudio.play().catch(() => { });
   if (!want && !musicAudio.paused) musicAudio.pause();
   const target = time < duckUntil ? MUSIC_DUCK : MUSIC_VOL;
   musicAudio.volume += (target - musicAudio.volume) * 0.08;
 }
-function startHeartbeat(vol = 0.7) { if (!SND.heartbeat || !A.enabled) return; if (!heartAudio) { heartAudio = SND.heartbeat.cloneNode(); heartAudio.loop = true; heartAudio.play().catch(() => { }); } heartAudio.volume = vol; }
+function startHeartbeat(vol = 0.7) { if (!SND.heartbeat || !A.enabled) return; if (!heartAudio) { heartAudio = SND.heartbeat.getPlayer(); heartAudio.loop = true; heartAudio.play().catch(() => { }); } heartAudio.volume = vol; }
 function stopHeartbeat() { if (heartAudio) { heartAudio.pause(); heartAudio = null; } }
 // Plays a voice clip from the sounds folder; falls back to the written line + computer voice if the clip is missing.
 function radioClip(clip, who, text) {
   if (A.enabled && A.voiceOn && SND[clip]) {
     if (voiceAudio) voiceAudio.pause();
     if (window.speechSynthesis) speechSynthesis.cancel();
-    voiceAudio = SND[clip].cloneNode(); voiceAudio.volume = 1; voiceAudio.play().catch(() => { });
+    voiceAudio = SND[clip].getPlayer(); voiceAudio.volume = 1; voiceAudio.play().catch(() => { });
     const dur = (SND[clip].duration || 3) + 0.4;
     state.radio = { who: 'INCOMING TRANSMISSION', text: '', clip: true, t0: time, dur };
     playCustom('control', 0.5); duckUntil = time + dur;
@@ -1134,7 +1391,7 @@ function radio(who, text, say = true) {
   const rec = SND[LANCER_LINES[text]];
   if (rec && A.enabled && A.voiceOn) {   // your recording: keep the subtitle, skip the computer voice
     if (voiceAudio) voiceAudio.pause(); if (window.speechSynthesis) speechSynthesis.cancel();
-    voiceAudio = rec.cloneNode(); voiceAudio.play().catch(() => { });
+    voiceAudio = rec.getPlayer(); voiceAudio.play().catch(() => { });
     state.radio.dur = Math.max(state.radio.dur, (rec.duration || 3) + 0.5); duckUntil = time + state.radio.dur;
     return;
   }
@@ -1145,18 +1402,19 @@ function reset() {
   for (const b of bolts) scene.remove(b.m); bolts.length = 0;
   for (const p of parts) { scene.remove(p.sp); pool.push(p.sp); } parts.length = 0;
   for (const d of drones) world.remove(d.g); drones.length = 0;
+  for (const r of raiders) world.remove(r.g); raiders.length = 0;
   for (const t of torps) scene.remove(t.sp); torps.length = 0;
   if (voiceAudio) voiceAudio.pause(); stopHeartbeat();
   lastObsZ = 1e9;
   chunks.forEach((c, i) => { c.z = 2600 - i * CH; c.g.position.z = c.z; fillChunk(c); });
   Object.assign(state, {
     t: 0, phase: 'intro', shields: 100, score: 0, turretKills: 0, droneKills: 0, shots: 0, hits: 0,
-    fa: null, final: false, inRange: false, torpFired: false, torpTime: 0, portHit: false, hitT: 0, escapeT: 0, finaleT: 0,
+    torpCam: null, torpCamOn: false, raidIdx: 0, fa: null, final: false, inRange: false, torpFired: false, torpTime: 0, portHit: false, hitT: 0, escapeT: 0, finaleT: 0,
     boom: false, boomT: 0, said: {}, radioIdx: 0, droneIdx: 0, radio: null, shake: 0, dmg: 0, white: 0, invuln: 0,
     warn: false, chainUntil: 0, flakT: 0, beepT: 0, fireCd: 0, firing: false, gunSide: 0, crashes: 0, qteActive: null, qteResult: null, qteTotal: 0, qteOk: 0, qtePerfect: 0, clipIdx: 0, droidT: time + rand(18, 28), lastAlert: 0, obsTotal: 0, obsCleared: 0, cleanPasses: 0, popup: null
   });
   Object.assign(rig, { x: 0, y: 28, z: 2350, vx: 0, vy: 0, roll: 0, pitch: 0, yaw: 0, prevZ: 2350 });
-  world.visible = true; finale.visible = false; stationGroup.visible = true; shock.visible = false; fireball.visible = false; finaleLight.intensity = 0;
+  cockpit.visible = true; world.visible = true; finale.visible = false; stationGroup.visible = true; shock.visible = false; shock2.visible = false; shockGlow.visible = false; fireball.visible = false; slowmo.until = 0; finaleLight.intensity = 0;
   scene.fog = FOG; FOG.color.copy(FOG_BASE); dust.visible = true; resetScripted();
   aim.set(0, 0); aimTarget.set(0, 0);
   if (A.music) { A.music.setMode('battle'); A.music.intensity = 0; }
@@ -1286,6 +1544,7 @@ function updateVR(dt) {
 }
 async function enterVR() {
   if (!navigator.xr) return;
+  A.unlock();
   let session;
   try { session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] }); }
   catch (e) { document.getElementById('vrMsg').textContent = 'Could not start VR: ' + (e.message || e); return; }
@@ -1390,6 +1649,10 @@ function updateTorps(dt) {
   for (let i = torps.length - 1; i >= 0; i--) {
     const t = torps[i]; t.u += dt / t.T;
     if (t.u < 0) continue;
+    if (!t.miss && t.u > 0.7 && !state.torpCam && state.phase !== 'finale') {
+      state.torpCam = { start: state.t, torp: t, side: rig.x > 0 ? -1 : 1 };
+      slowMo(vrOn ? 0.35 : 0.2, vrOn ? 1.6 : 2.3); A.whoosh(0); playCustom('flyby', 0.6);
+    }
     const u = Math.min(1, t.u), a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
     t.sp.position.set(a * t.S.x + b * t.C.x + c * t.E.x, a * t.S.y + b * t.C.y + c * t.E.y, a * t.S.z + b * t.C.z + c * t.E.z);
     spawnPart(t.sp.position, ZERO, 0.4, 1.6, 0.4, glowTex, C(1.5, 2.5, 6), true);
@@ -1400,7 +1663,7 @@ function portHit() {
   state.portHit = true; state.hitT = state.t; state.score += 5000;
   playCustom('explosion-2', 1); setTimeout(() => playCustom('explosion', 0.9), 300); setTimeout(() => playCustom('droid', 0.6), 1600);
   const P0 = new V3(0, 2, -L);
-  explode(P0, 3.2); state.white = 0.55; state.shake += 2;
+  explode(P0, 3.2); state.white = state.torpCamOn ? 0.18 : 0.55; state.shake += 2;
   for (let i = 0; i < 40; i++) spawnPart(P0, new V3(rand(-12, 12), rand(60, 160), rand(-12, 12)), rand(0.8, 1.6), 4, 18, fireTex, FIRE, true);
   state.chainUntil = state.t + 3.5;
   setTimeout(() => radio('LANCER LEADER', "Direct hit! Pull up, Five! Get clear before she blows!"), 500);
@@ -1409,15 +1672,17 @@ function portHit() {
 function computeTargets() {
   hudTargets = []; lockTarget = null; let best = 0.14, bestAuto = null, bestAutoD = 1e9;
   const consider = (pos, kind) => {
-    const ahead = rig.z - pos.z; if (ahead < 70 || ahead > 900 || Math.abs(pos.x) > 70) return;
+    const ahead = rig.z - pos.z; if (ahead < (kind === 'raider' ? 50 : 70) || ahead > 900 || Math.abs(pos.x) > 70) return;
     tmpV.copy(pos).project(camera); if (tmpV.z > 1 || Math.abs(tmpV.x) > 1.05 || Math.abs(tmpV.y) > 1.05) return;
     const ndc = new THREE.Vector2(tmpV.x, tmpV.y), d = ndc.distanceTo(aim);
     const tg = { ndc, ahead, pos, kind, locked: false }; hudTargets.push(tg);
     if (d < best) { best = d; lockTarget = pos; tg.locked = true; hudTargets.forEach(h => { if (h !== tg) h.locked = false; }); }
-    if (ahead > 160 && ahead < 720 && Math.abs(tmpV.x) < 0.9 && Math.abs(tmpV.y) < 0.85 && ahead < bestAutoD) { bestAutoD = ahead; bestAuto = tg; }
+    const rank = kind === 'raider' ? ahead - 1000 : ahead;   // the autopilot gunner goes for raiders first
+    if (ahead > (kind === 'raider' ? 50 : 160) && ahead < 720 && Math.abs(tmpV.x) < 0.9 && Math.abs(tmpV.y) < 0.85 && rank < bestAutoD) { bestAutoD = rank; bestAuto = tg; }
   };
   for (const t of turrets) if (t.alive) consider(t.pos, 'turret');
   for (const d of drones) if (d.alive) consider(d.g.position, 'drone');
+  for (const r of raiders) if (r.alive && r.t > (state.autopilotOn ? 5.5 : 2)) consider(r.g.position, 'raider');   // the demo lets them show off first
   return bestAuto;
 }
 
@@ -1647,6 +1912,8 @@ function stationBoom() {
   state.boom = true; state.boomT = state.finaleT;
   fireball.visible = true; fireball.scale.setScalar(10); fireball.material.opacity = 1;
   shock.visible = true; shock.scale.setScalar(700); shock.material.opacity = 1;
+  shock2.visible = true; shock2.scale.setScalar(500); shock2.material.opacity = 1; shockGlow.visible = true;
+  slowMo(0.3, 1.1);
   for (let i = 0; i < 170; i++) { const d = new V3().randomDirection(); spawnPart(d.clone().multiplyScalar(rand(0, 350)), d.multiplyScalar(rand(150, 750)), rand(1.5, 4), rand(80, 200), rand(400, 900), fireTex, C(3, 1.6, 0.7).multiplyScalar(rand(0.6, 1.2)), true); }
   for (let i = 0; i < 110; i++) { const d = new V3().randomDirection(); spawnPart(ZERO, d.multiplyScalar(rand(800, 1900)), rand(1.5, 3), 12, 4, glowTex, C(6, 4, 2), true); }
   for (let i = 0; i < 40; i++) { const d = new V3().randomDirection(); spawnPart(d.clone().multiplyScalar(500), d.multiplyScalar(rand(60, 200)), rand(4, 7), 200, 900, smokeTex, C(0.25, 0.2, 0.2), false); }
@@ -1661,9 +1928,17 @@ function updateFinale(dt) {
   if (!state.boom && ft > 3.4) stationBoom();
   if (state.boom) {
     const bt = ft - state.boomT;
-    fireball.scale.setScalar(Math.min(1, bt / 0.5) * 3600 + 10); fireball.material.opacity = clamp(1 - (bt - 0.4) / 3, 0, 1);
+    fireball.scale.setScalar(Math.min(1, bt / 0.5) * 3600 + 10); fireball.material.opacity = clamp(1 - (bt - 0.3) / 1.5, 0, 1);
     stationGroup.visible = bt < 0.25;
-    shock.scale.setScalar(700 + bt * 2900); shock.material.opacity = clamp(1 - bt / 5.5, 0, 1);
+    // the shockwave: a fast bright ring and a slower blue one, rolling outward until the first one sweeps past you
+    const camD = camera.position.length(), r1 = 700 + bt * 1500 + bt * bt * 260, r2 = 500 + bt * 1050;
+    shock.scale.setScalar(r1); shock.material.opacity = clamp(1.15 - r1 / (camD * 1.6), 0, 1);
+    shock2.scale.setScalar(r2); shock2.material.opacity = clamp(1 - bt / 7, 0, 1) * 0.8;
+    shockGlow.scale.setScalar(r1 * 1.1); shockGlow.material.opacity = clamp(0.1 - bt * 0.015, 0, 1);
+    if (!state.said.wave && r1 > camD * 0.97) {   // it hits us
+      state.said.wave = true; state.shake = 3.5; state.white = Math.max(state.white, 0.3); addGlint(0.6, 1, 0.8, 0.6);
+      playCustom('explosion-2', 0.9); A.explosion(2, 0, 0.8); slowMo(0.45, 0.5);
+    }
     finaleLight.intensity *= Math.exp(-1.2 * dt);
     if (bt > 1.6 && !state.said.gone) { state.said.gone = true; radioClip('vo-we-did-it', 'LANCER TWO', "She's gone! Incredible shot, Lancer Five!"); }
     if (bt > 2.4 && A.music && A.music.mode !== 'victory') A.music.setMode('victory');
@@ -1678,7 +1953,7 @@ function updateWorld(dt) {
   let minZ = Infinity; for (const c of chunks) minZ = Math.min(minZ, c.z);
   for (const c of chunks) if (c.z - CH > rig.z + 80) { c.z = minZ - CH; minZ = c.z; c.g.position.z = c.z; fillChunk(c); }
   // turrets
-  const canFire = state.phase === 'intro' || state.phase === 'trench';
+  const canFire = (state.phase === 'intro' || state.phase === 'trench') && !raiders.length;   // towers hold fire while raiders are about
   const prog = clamp(-rig.z / L, 0, 1);
   for (const t of turrets) {
     if (!t.alive) {
@@ -1704,6 +1979,7 @@ function updateWorld(dt) {
         if (!playCustom(Math.random() < 0.15 ? 'turret-blaster-multi' : 'turret-blaster', 0.45 * v, 120)) A.laser(clamp((muzzle.x - rig.x) / 30, -1, 1), true, v); }
     }
   }
+  updateRaiders(dt);
   // drones
   for (let i = drones.length - 1; i >= 0; i--) {
     const d = drones[i], g = d.g;
@@ -1917,7 +2193,14 @@ function update(dt) {
   // camera with shake
   state.shake = Math.min(4, state.shake) * Math.exp(-3.5 * dt);
   const sh = state.shake;
-  if (state.phase !== 'finale') {
+  const tc = state.torpCam, tcOn = tc && !vrOn && state.phase !== 'finale' && state.t - tc.start < (state.portHit ? 0.55 + (state.hitT - tc.start) : 1.2);
+  if (!!tcOn !== state.torpCamOn) cockpit.visible = !tcOn;   // the cockpit stays with the ship, not the cinematic camera
+  state.torpCamOn = !!tcOn;
+  if (tcOn) {   // cinematic: low beside the exhaust port, watching the torpedoes dive in
+    const k = state.t - tc.start, tp = tc.torp.sp.position;
+    camera.position.set(tc.side * 15, 18 + k * 8 + (Math.random() - 0.5) * sh * 0.5, -L + 95 - k * 12);
+    camera.lookAt(state.portHit ? tmpV.set(0, 10, -L) : tmpV.copy(tp).lerp(tmpV2.set(0, 0, -L), 0.35));
+  } else if (state.phase !== 'finale') {
     camera.position.set(rig.x + (Math.random() - 0.5) * sh * 0.5, rig.y + (Math.random() - 0.5) * sh * 0.5, rig.z);
     camera.rotation.set(rig.pitch + (Math.random() - 0.5) * sh * 0.012, rig.yaw, rig.roll + (Math.random() - 0.5) * sh * 0.02);
   } else {
@@ -1926,6 +2209,7 @@ function update(dt) {
   camera.updateMatrixWorld();
 
   if (state.phase !== 'finale') updateWorld(dt);
+  updateGlass(dt); updateSpeedFX();
   updateBolts(dt); updateTorps(dt); updateParts(dt); updateBoltLights(); updateSun(); updateDebris(dt); updateScorch(dt); updateShipDamage(dt); updateScenery(dt); updateScripted(dt);
 
   // ambient world animation
@@ -1946,14 +2230,19 @@ function update(dt) {
 
   // speed dust
   if (dust.visible) {
-    const len = state.phase === 'escape' ? 9 : 5;
+    const cp = camera.position, boost = state.phase === 'escape' ? 1.9 : state.phase === 'intro' ? 0.6 : 1;
     for (let i = 0; i < DN; i++) {
       const p = dustPts[i];
-      if (p.z > camera.position.z + 5 || Math.abs(p.x - camera.position.x) > 90 || Math.abs(p.y - camera.position.y) > 70)
-        p.set(camera.position.x + rand(-60, 60), camera.position.y + rand(-40, 40), camera.position.z - rand(150, 450));
+      if (p.z > cp.z + 5 || Math.abs(p.x - cp.x) > 90 || Math.abs(p.y - cp.y) > 70) {
+        const near = i % 3 === 0;   // a third of them pass close to the cockpit
+        p.set(cp.x + (near ? rand(-14, 14) : rand(-60, 60)), cp.y + (near ? rand(-9, 9) : rand(-40, 40)), cp.z - rand(120, 450));
+      }
+      const lat = Math.hypot(p.x - cp.x, p.y - cp.y), close = clamp(1 - lat / 30, 0, 1), dz = clamp((cp.z - p.z) / 450, 0, 1);
+      const len = (4 + close * close * 34) * boost, b = (0.18 + close * 0.6) * (1 - dz * 0.7) * Math.min(1.3, boost);
       dustArr.set([p.x, p.y, p.z, p.x, p.y, p.z + len], i * 6);
+      dustCol.set([b * 0.75, b * 0.85, b, 0, 0, 0], i * 6);
     }
-    dustGeo.attributes.position.needsUpdate = true;
+    dustGeo.attributes.position.needsUpdate = true; dustGeo.attributes.color.needsUpdate = true;
   }
 
   // engine sound
@@ -2094,8 +2383,10 @@ function drawHUD() {
   if (vrOn) { if (state.dmg > 0.02) { g.fillStyle = `rgba(255,40,20,${state.dmg * 0.22})`; g.fillRect(0, 0, W, H); } if (state.white > 0.02) { g.fillStyle = `rgba(255,250,240,${Math.min(0.4, state.white * 0.4)})`; g.fillRect(0, 0, W, H); } }
   if (ph === 'intro') lb = state.t < INTRO - 2 ? 1 : clamp((INTRO - state.t) / 2, 0, 1);
   if (ph === 'finale') lb = clamp(state.finaleT / 1.5, 0, 1);
+  if (state.torpCamOn) lb = 1;
   if (vrOn) lb = 0;
   if (lb > 0) { g.fillStyle = '#000'; const bh = H * 0.1 * lb; g.fillRect(0, 0, W, bh); g.fillRect(0, H - bh, W, bh); }
+  if (state.torpCamOn) return;   // the torpedo cut is pure cinema: no HUD
 
   // title card
   if (ph === 'intro') {
@@ -2130,10 +2421,18 @@ function drawHUD() {
   }
 
   if (ph === 'trench') {
+    // friendly tags
+    for (const w of wings) {
+      if (!w.g.visible || !w.alive) continue;
+      tmpV.copy(w.g.position).project(camera); if (tmpV.z > 1 || Math.abs(tmpV.x) > 1 || Math.abs(tmpV.y) > 1) continue;
+      const sx = (tmpV.x + 1) / 2 * W, sy = (1 - tmpV.y) / 2 * H;
+      g.fillStyle = CYAN; g.font = font(14); g.textAlign = 'center'; g.globalAlpha = 0.85;
+      g.fillText(w.name === 'LEADER' ? '◆ LANCER LEADER' : '◆ LANCER THREE', sx, sy - 34 * u); g.globalAlpha = 1;
+    }
     // target brackets
     for (const t of hudTargets) {
       const sx = (t.ndc.x + 1) / 2 * W, sy = (1 - t.ndc.y) / 2 * H, s = clamp(5200 / t.ahead, 14, 60) * u;
-      g.strokeStyle = t.locked ? RED : (t.kind === 'drone' ? 'rgba(255,120,90,0.8)' : AMB2); g.lineWidth = 2 * u;
+      g.strokeStyle = t.locked ? RED : (t.kind !== 'turret' ? 'rgba(255,120,90,0.8)' : AMB2); g.lineWidth = 2 * u;
       g.beginPath();
       for (const [dx, dy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { g.moveTo(sx + dx * s, sy + dy * s * 0.6); g.lineTo(sx + dx * s, sy + dy * s); g.lineTo(sx + dx * s * 0.6, sy + dy * s); }
       g.stroke();
@@ -2271,7 +2570,9 @@ function autoQuality(dt) {   // a slow classroom computer drops shadows and lase
   else if (fps < 34 && pixelRatio > 0.8) setQuality(Math.max(0.75, pixelRatio - 0.25));
 }
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const rdt = Math.min(0.05, (now - last) / 1000); last = now;
+  slowmo.k = lerp(slowmo.k, performance.now() < slowmo.until ? slowmo.to : 1, damp(performance.now() < slowmo.until ? 14 : 3, rdt));
+  const dt = rdt * slowmo.k;
   if (!paused) { time += dt; update(dt); }
   if (vrOn) {   // headset: render straight to the eyes (no screen post-processing), HUD on the visor
     updateVR(dt);
@@ -2292,7 +2593,7 @@ window.__ready = true;
 document.getElementById('loadMsg').textContent = 'Ready. Click a button to start (this also turns on the sound).';
 document.getElementById('bPlay').disabled = false; document.getElementById('bDemo').disabled = false; document.getElementById('bVR').disabled = false;
 // test hooks (used for checking phases quickly)
-window.__dbg = { vrPreview: (on = true) => { vrSim = on; setVRMode(on); xrCam.aspect = innerWidth / innerHeight; xrCam.updateProjectionMatrix(); hud.style.visibility = on ? 'hidden' : ''; }, xrCam, shipRig, SND, A, playCustom, radioClip, renderer, sun, wings, squadron, camera, scene, bolts, parts, reset: () => reset(), hit: () => playerHit(8), crash: () => playerCrash(), boom: (z) => explode(new V3(0, 20, rig.z - (z || 120)), 1.5), state, rig, L, INTRO, finale: () => { state.phase = 'escape'; startFinale(); }, jump: t => {
+window.__dbg = { raiders, turrets, vrPreview: (on = true) => { vrSim = on; setVRMode(on); xrCam.aspect = innerWidth / innerHeight; xrCam.updateProjectionMatrix(); hud.style.visibility = on ? 'hidden' : ''; }, xrCam, shipRig, SND, A, playCustom, radioClip, renderer, sun, wings, squadron, camera, scene, bolts, parts, reset: () => reset(), hit: () => playerHit(8), crash: () => playerCrash(), boom: (z) => explode(new V3(0, 20, rig.z - (z || 120)), 1.5), state, rig, L, INTRO, finale: () => { state.phase = 'escape'; startFinale(); }, jump: t => {
   state.t = t; state.phase = 'trench'; rig.z = -SPEED * (t - INTRO); rig.prevZ = rig.z;
   while (state.radioIdx < RADIO.length && RADIO[state.radioIdx][0] < t) state.radioIdx++;
   while (state.droneIdx < DRONE_TIMES.length && DRONE_TIMES[state.droneIdx] < t) state.droneIdx++;
