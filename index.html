@@ -651,12 +651,99 @@ for (let k = 0; k < 6; k++) {
 const finaleLight = new THREE.PointLight(0xffaa66, 0, 0, 0); finale.add(finaleLight);
 const fireball = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: C(8, 6, 4), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
 fireball.visible = false; finale.add(fireball);
-const shock = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: ringTex, color: C(5, 3, 1.8), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: false }));
+const shock = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: ringTex, color: C(2.4, 1.5, 0.9), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: false }));
 shock.rotation.set(-Math.PI / 2 + 0.7, 0, 0.1); shock.visible = false; finale.add(shock);
 const shock2 = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: ringTex, color: C(1.6, 2.6, 6), blending: THREE.AdditiveBlending, side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: false }));
 shock2.rotation.set(-Math.PI / 2 + 0.95, 0.25, -0.2); shock2.visible = false; finale.add(shock2);
 const shockGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: C(3, 2.2, 1.6), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
 shockGlow.visible = false; finale.add(shockGlow);
+
+// ---- the station's death: glowing cracks, surface eruptions, a churning plasma fireball and red-hot wreckage
+const NOISE_GLSL = `
+  float hash(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float noise(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z); }
+  float fbm(vec3 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; } return v; }`;
+function plasmaMat(seed, hot) {
+  return new THREE.ShaderMaterial({
+    uniforms: { time: { value: 0 }, age: { value: 0 }, seed: { value: seed }, hot: { value: hot } },
+    vertexShader: NOISE_GLSL + `
+      uniform float time, seed; varying vec3 vN, vView, vP;
+      void main(){
+        vec3 p = position; float n = fbm(p * 2.0 + vec3(seed, seed * 1.7, time * 0.25));
+        p *= 1.0 + (n - 0.5) * 0.55;   // lumpy, billowing surface
+        vec4 wp = modelMatrix * vec4(p, 1.0);
+        vN = normalize(mat3(modelMatrix) * normal); vView = normalize(cameraPosition - wp.xyz); vP = p;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: NOISE_GLSL + `
+      uniform float time, age, seed, hot; varying vec3 vN, vView, vP;
+      void main(){
+        float f = fbm(vP * 3.5 + vec3(seed, time * 0.5, time * 0.3));
+        float rim = 1.0 - abs(dot(normalize(vN), vView));
+        float heat = clamp((1.0 - age * 1.25) * (0.35 + f * 0.9) + hot * 0.2, 0.0, 1.0);
+        vec3 col = mix(vec3(0.22, 0.03, 0.01), vec3(1.0, 0.32, 0.04), smoothstep(0.0, 0.4, heat));
+        col = mix(col, vec3(1.0, 0.78, 0.35), smoothstep(0.35, 0.75, heat));
+        col = mix(col, vec3(1.15, 1.1, 1.0), smoothstep(0.78, 1.0, heat));
+        float wisp = smoothstep(0.2 + age * 0.45, 0.7 + age * 0.2, f);   // breaks into ragged wisps as it cools
+        float a = wisp * (0.3 + 0.7 * rim) * pow(max(0.0, 1.0 - age), 1.2);
+        gl_FragColor = vec4(col * (0.4 + 0.9 * heat), a * 0.3);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false
+  });
+}
+const plasmaGeo = new THREE.IcosahedronGeometry(1, 5);
+const plasma = [plasmaMat(0, 1), plasmaMat(11.3, 0.4), plasmaMat(27.1, 0)].map(m => { const o = new THREE.Mesh(plasmaGeo, m); o.visible = false; o.renderOrder = 3; finale.add(o); return o; });
+// glowing fractures that spread over the hull just before it goes
+const crackGlowTex = (() => {
+  const c = makeCanvas(2048, 1024), g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, 2048, 1024);
+  g.lineCap = 'round'; g.strokeStyle = '#fff';
+  for (let i = 0; i < 60; i++) {
+    let x = rand(0, 2048), y = rand(120, 900), a = rand(0, 6.28);
+    for (let k = 0; k < 30; k++) { a += rand(-0.5, 0.5); const nx = x + Math.cos(a) * 22, ny = y + Math.sin(a) * 14; g.lineWidth = rand(1.5, 5) * (1 - k / 34); g.beginPath(); g.moveTo(x, y); g.lineTo(nx, ny); g.stroke(); x = nx; y = ny; }
+  }
+  const t = new THREE.CanvasTexture(c); return t;
+})();
+const crackShell = new THREE.Mesh(new THREE.SphereGeometry(708, 64, 32), new THREE.MeshBasicMaterial({ map: crackGlowTex, color: C(5, 1.7, 0.5), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+stationGroup.add(crackShell);
+// wreckage: hundreds of hull plates and girders tumbling outward, red-hot at first
+const WRECK_N = 280;
+const wreckMat = new THREE.MeshStandardMaterial({ color: 0x5c6068, roughness: 0.7, metalness: 0.5, map: panelTex, emissive: 0xff5a18, emissiveIntensity: 3, flatShading: true });
+const wreck = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.35, 1.4), wreckMat, WRECK_N); wreck.frustumCulled = false; wreck.visible = false; finale.add(wreck);
+const wreckData = Array.from({ length: WRECK_N }, () => ({ p: new V3(), v: new V3(), axis: new V3(), spin: 0, s: new V3(), q: new THREE.Quaternion() }));
+const wreckDummy = new THREE.Object3D();
+function startWreck() {
+  wreck.visible = true;
+  for (const w of wreckData) {
+    const d = new V3().randomDirection();
+    w.p.copy(d).multiplyScalar(rand(560, 700)); w.v.copy(d).multiplyScalar(rand(180, 900)).add(tmpV.randomDirection().multiplyScalar(80));
+    w.axis.randomDirection(); w.spin = rand(0.3, 2.5); const sz = Math.pow(Math.random(), 2) * 60 + 8; w.s.set(sz, sz * rand(0.5, 1.2), sz * rand(0.6, 1.6)); w.q.random();
+  }
+}
+function updateWreck(dt, bt) {
+  wreckMat.emissiveIntensity = 3 * Math.exp(-bt * 0.7) + 0.15;
+  for (let i = 0; i < WRECK_N; i++) {
+    const w = wreckData[i]; w.p.addScaledVector(w.v, dt); w.v.multiplyScalar(Math.exp(-0.08 * dt));
+    w.q.multiply(tmpQ.setFromAxisAngle(w.axis, w.spin * dt));
+    wreckDummy.position.copy(w.p); wreckDummy.quaternion.copy(w.q); wreckDummy.scale.copy(w.s); wreckDummy.updateMatrix(); wreck.setMatrixAt(i, wreckDummy.matrix);
+  }
+  wreck.instanceMatrix.needsUpdate = true;
+}
+const tmpQ = new THREE.Quaternion();
+function surfaceBurst(big) {   // a fire erupting from the hull on the side facing you
+  let d; for (let k = 0; k < 8; k++) { d = new V3().randomDirection(); if (d.dot(tmpV.copy(camera.position).normalize()) > 0.25) break; }
+  const p = d.clone().multiplyScalar(706), s = big ? 1.8 : 1;
+  spawnPart(p, ZERO, 0.3, 30 * s, 150 * s, glowTex, C(3, 1.9, 1.1), true);
+  for (let i = 0; i < 3; i++) spawnPart(p, d.clone().multiplyScalar(rand(40, 140) * s).add(tmpV.randomDirection().multiplyScalar(30)), rand(0.6, 1.1), 25 * s, 90 * s, fireTex, C(1.3, 0.55, 0.22), true);
+  for (let i = 0; i < 2; i++) spawnPart(p, d.clone().multiplyScalar(rand(20, 60)), rand(1.5, 2.5), 30 * s, 140 * s, smokeTex, C(0.16, 0.13, 0.12), false);
+  if (big) A.explosion(0.8, 0, 0.35);
+}
+function resetStationFX() {
+  bloom.threshold = 0.8; bloom.strength = 0.85;
+  crackShell.material.opacity = 0; stationMat.emissive.set(0xffffff); stationMat.emissiveIntensity = 2.2;
+  plasma.forEach(o => o.visible = false); wreck.visible = false;
+}
 
 // ============================================================ cockpit (original starfighter)
 const cockpit = new THREE.Group(); camera.add(cockpit);
@@ -688,12 +775,12 @@ cbox(0.6, 0.03, 0.16, 0, 0.19, 0.05, cockMat, 0.2, 0, 0, housing);
 const btnGeo = new THREE.BoxGeometry(0.035, 0.014, 0.035);
 const btnMats = [C(5, 0.4, 0.3), C(0.4, 4, 0.8), C(5, 3, 0.5), C(0.6, 1.5, 5)].map(c => new THREE.MeshBasicMaterial({ color: c }));
 const btnOff = new THREE.MeshBasicMaterial({ color: 0x222222 });
-const buttons = [], consoles = [];
+const buttons = [], consoles = [], gaugeScreens = [];
 for (const s of [-1, 1]) {
   const g = new THREE.Group(); g.rotation.set(-0.25, -s * 0.35, s * 0.18); cockpit.add(g); consoles.push(g);
   cbox(0.75, 0.22, 0.6, 0, 0, 0, cockMat, 0, 0, 0, g);
   cbox(0.77, 0.03, 0.04, 0, 0.11, 0.3, trimMat, 0, 0, 0, g);
-  const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.2), new THREE.MeshBasicMaterial({ map: gaugeTex, color: C(1.4, 1.4, 1.4) }));
+  const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.2), new THREE.MeshBasicMaterial({ map: gaugeTex, color: C(1.4, 1.4, 1.4) })); gaugeScreens.push(scr);
   scr.rotation.x = -Math.PI / 2 + 0.5; scr.position.set(-s * 0.13, 0.12, -0.05); g.add(scr);
   for (let i = 0; i < 12; i++) {
     const mat = pick(btnMats), b = new THREE.Mesh(btnGeo, mat);
@@ -743,6 +830,28 @@ const glassTex = (() => {
 const glassMat = new THREE.MeshBasicMaterial({ map: glassTex, color: new THREE.Color(0.5, 0.55, 0.65), transparent: true, opacity: 0.25, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide });
 const glassFront = new THREE.Mesh(new THREE.PlaneGeometry(1.86, 1.26), glassMat); glassFront.position.set(0, 0.05, -1.07); glassFront.renderOrder = 5; cockpit.add(glassFront);
 const glassTop = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 1.55), glassMat); glassTop.position.set(0, 0.8, -0.34); glassTop.rotation.x = Math.PI / 2 - 0.17; glassTop.renderOrder = 5; cockpit.add(glassTop);
+// cracks: three separate ones appear as shields fall below 70%, 45% and 20%, and stay until the next run
+function crackTexture(seed) {
+  const c = makeCanvas(512, 512), g = c.getContext('2d'), cx = 256, cy = 256;
+  g.strokeStyle = 'rgba(235,245,255,0.9)'; g.lineCap = 'round';
+  const arm = (x, y, a, len, w, depth) => {
+    let px = x, py = y;
+    for (let k = 0; k < 6; k++) {
+      a += rand(-0.35, 0.35); const nx = px + Math.cos(a) * len / 6, ny = py + Math.sin(a) * len / 6;
+      g.lineWidth = w * (1 - k / 7); g.beginPath(); g.moveTo(px, py); g.lineTo(nx, ny); g.stroke();
+      if (depth < 2 && Math.random() < 0.3) arm(nx, ny, a + rand(-1, 1), len * 0.45, w * 0.6, depth + 1);
+      px = nx; py = ny;
+    }
+  };
+  const n = 7 + seed * 2; for (let i = 0; i < n; i++) arm(cx, cy, i / n * 6.28 + rand(-0.2, 0.2), rand(130, 240), 1.6, 0);
+  g.lineWidth = 1.2; for (let r = 18; r < 70; r += rand(16, 26)) { g.beginPath(); for (let a = 0; a < 6.3; a += 0.45) g.lineTo(cx + Math.cos(a) * r * rand(0.8, 1.2), cy + Math.sin(a) * r * rand(0.8, 1.2)); g.closePath(); g.stroke(); }   // the shattered ring around the impact
+  const gr = g.createRadialGradient(cx, cy, 0, cx, cy, 26); gr.addColorStop(0, 'rgba(255,255,255,0.7)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(cx - 26, cy - 26, 52, 52);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const CRACKS = [[70, -0.62, 0.32, 0.62], [45, 0.64, -0.14, 0.7], [20, 0.38, 0.48, 0.78]].map(([at, x, y, size], i) => {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshBasicMaterial({ map: crackTexture(i), transparent: true, opacity: 0.55, depthWrite: false, fog: false, toneMapped: false }));
+  m.position.set(x, y, -1.066); m.rotation.z = rand(0, 6.28); m.renderOrder = 6; m.visible = false; cockpit.add(m); return { m, at };
+});
 const glint = { v: 0, col: new THREE.Color(1, 0.6, 0.3) };
 function addGlint(v, r, g, b) { if (v > glint.v * 0.6) glint.col.setRGB(r, g, b); glint.v = Math.min(2, glint.v + v); }
 function updateGlass(dt) {
@@ -750,8 +859,10 @@ function updateGlass(dt) {
   const lit = 0.06 + glint.v * 0.45 + gunLight.intensity * 0.004 + state.white * 0.2 + state.dmg * 0.2;
   glassMat.opacity = Math.min(0.5, lit);
   glassMat.color.setRGB(0.45, 0.5, 0.6).lerp(glint.col, clamp(glint.v, 0, 1));
+  for (const c of CRACKS) if (c.m.visible) c.m.material.opacity = 0.26 + glint.v * 0.3;
 }
 const cockFill = new THREE.PointLight(0x88aaff, 0.6, 2.5, 2); cockFill.position.set(0, -0.3, -0.5); camera.add(cockFill);
+const alarmLight = new THREE.PointLight(0xff2010, 0, 3, 2); alarmLight.position.set(0, 0.5, -0.6); cockpit.add(alarmLight);   // red emergency light when shields are critical
 const gunLight = new THREE.PointLight(0xff3020, 0, 12, 2); gunLight.position.set(0, -1, -4); camera.add(gunLight);
 function layoutCockpit() {
   const hw = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect;
@@ -1240,29 +1351,38 @@ function explode(pos, size = 1, opts = {}) {
   addGlint(size * clamp(1 - dist / 700, 0, 1) * 0.9, 1, 0.55, 0.25);
   if (!opts.silent) A.explosion(size, clamp((pos.x - rig.x) / 40, -1, 1), clamp(1 - dist / 1400, 0, 1));
 }
+const impactLights = [0, 1].map(() => { const l = new THREE.PointLight(0xff7a40, 0, 30, 2); scene.add(l); return l; }); let impactIdx = 0;
 function sparks(pos, nrm) {
   spawnPart(pos, ZERO, 0.12, 1, 4, glowTex, C(6, 2.5, 1.2), true);
-  for (let i = 0; i < 7; i++) { const v = tmpV.randomDirection(); if (nrm && v.dot(nrm) < 0) v.reflect(nrm); spawnPart(pos, v.multiplyScalar(rand(20, 55)), rand(0.25, 0.55), 0.45, 0.1, glowTex, SPARK, true); }
+  spawnPart(pos, ZERO, 0.07, 3, 9, glowTex, C(9, 6, 4), true);   // white-hot flash where the bolt lands
+  if (nrm) spawnPart(tmpV2.copy(pos).addScaledVector(nrm, 0.6), ZERO, 0.22, 4, 2, ringTex, C(3, 1.4, 0.6), true);
+  if (!lowQuality && pos.distanceToSquared(camera.position) < 400 * 400) { const l = impactLights[impactIdx++ % 2]; l.position.copy(pos); if (nrm) l.position.addScaledVector(nrm, 2); l.intensity = 900; }
+  for (let i = 0; i < 12; i++) { const v = tmpV.randomDirection(); if (nrm && v.dot(nrm) < 0) v.reflect(nrm); spawnPart(pos, v.multiplyScalar(rand(20, 55)), rand(0.25, 0.55), 0.45, 0.1, glowTex, SPARK, true); }
   spawnPart(pos, tmpV.set(0, 3, 0), rand(0.6, 1), 1, 4, smokeTex, SMOKE, false);
   if (nrm) scorch(pos, nrm);
 }
 
 // ============================================================ bolts
-const boltGeo = new THREE.CylinderGeometry(0.3, 0.3, 1, 6); boltGeo.rotateX(Math.PI / 2);
-const pBoltMat = new THREE.MeshBasicMaterial({ color: C(14, 3, 2), fog: false });
-const boltGlowGeo = new THREE.CylinderGeometry(0.65, 0.65, 1.1, 8); boltGlowGeo.rotateX(Math.PI / 2);
-const pGlowMat = new THREE.MeshBasicMaterial({ color: C(2, 0.18, 0.1), transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
-const eGlowMat = new THREE.MeshBasicMaterial({ color: C(0.15, 1.6, 0.25), transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+// a bolt is three nested tubes: a white-hot core, a colored sheath and a soft outer glow
+const boltGeo = new THREE.CylinderGeometry(0.17, 0.17, 1, 6); boltGeo.rotateX(Math.PI / 2);
+const pBoltMat = new THREE.MeshBasicMaterial({ color: C(16, 11, 9), fog: false });
+const boltSheathGeo = new THREE.CylinderGeometry(0.38, 0.3, 1.02, 8); boltSheathGeo.rotateX(Math.PI / 2);
+const pSheathMat = new THREE.MeshBasicMaterial({ color: C(9, 1.1, 0.6), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const eSheathMat = new THREE.MeshBasicMaterial({ color: C(0.8, 8, 1.2), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const boltGlowGeo = new THREE.CylinderGeometry(0.95, 0.7, 1.12, 8); boltGlowGeo.rotateX(Math.PI / 2);
+const pGlowMat = new THREE.MeshBasicMaterial({ color: C(2, 0.18, 0.1), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const eGlowMat = new THREE.MeshBasicMaterial({ color: C(0.15, 1.6, 0.25), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
 const boltLights = [0, 1, 2, 3].map(() => { const l = new THREE.PointLight(0xff3020, 0, 45, 2); scene.add(l); return l; });
 function updateBoltLights() {   // the nearest bolts cast colored light on the trench
   const near = bolts.filter(b => Math.abs(b.m.position.z - camera.position.z) < 320).sort((a, b) => a.m.position.distanceToSquared(camera.position) - b.m.position.distanceToSquared(camera.position));
   boltLights.forEach((l, i) => { const b = near[i]; if (!b || lowQuality) { l.intensity = 0; return; } l.position.copy(b.m.position); l.color.set(b.enemy ? 0x40ff60 : 0xff3020); l.intensity = b.enemy ? 260 : 420; });
 }
-const eBoltMat = new THREE.MeshBasicMaterial({ color: C(2, 12, 2.5), fog: false });
+const eBoltMat = new THREE.MeshBasicMaterial({ color: C(10, 16, 10), fog: false });
 const bolts = [];
 function fireBolt(from, vel, enemy) {
-  const m = new THREE.Mesh(boltGeo, enemy ? eBoltMat : pBoltMat); m.add(new THREE.Mesh(boltGlowGeo, enemy ? eGlowMat : pGlowMat));
-  m.position.copy(from); m.scale.set(1, 1, enemy ? 11 : 16); m.quaternion.setFromUnitVectors(ZAXIS, tmpV.copy(vel).normalize());
+  const m = new THREE.Mesh(boltGeo, enemy ? eBoltMat : pBoltMat);
+  m.add(new THREE.Mesh(boltGlowGeo, enemy ? eGlowMat : pGlowMat)); m.add(new THREE.Mesh(boltSheathGeo, enemy ? eSheathMat : pSheathMat));
+  m.position.copy(from); m.scale.set(1, 1, enemy ? 17 : 24); m.quaternion.setFromUnitVectors(ZAXIS, tmpV.copy(vel).normalize());
   const b = { m, vel: vel.clone(), life: enemy ? 3 : 1.2, enemy, prev: from.clone(), whoosh: false }; scene.add(m); bolts.push(b); return b;
 }
 const shipPos = new V3();
@@ -1414,6 +1534,7 @@ function reset() {
     warn: false, chainUntil: 0, flakT: 0, beepT: 0, fireCd: 0, firing: false, gunSide: 0, crashes: 0, qteActive: null, qteResult: null, qteTotal: 0, qteOk: 0, qtePerfect: 0, clipIdx: 0, droidT: time + rand(18, 28), lastAlert: 0, obsTotal: 0, obsCleared: 0, cleanPasses: 0, popup: null
   });
   Object.assign(rig, { x: 0, y: 28, z: 2350, vx: 0, vy: 0, roll: 0, pitch: 0, yaw: 0, prevZ: 2350 });
+  CRACKS.forEach(c => c.m.visible = false); clearChase(); resetStationFX();
   cockpit.visible = true; world.visible = true; finale.visible = false; stationGroup.visible = true; shock.visible = false; shock2.visible = false; shockGlow.visible = false; fireball.visible = false; slowmo.until = 0; finaleLight.intensity = 0;
   scene.fog = FOG; FOG.color.copy(FOG_BASE); dust.visible = true; resetScripted();
   aim.set(0, 0); aimTarget.set(0, 0);
@@ -1627,6 +1748,7 @@ function playerFire() {
   const vel = aimPt.sub(tip).normalize().multiplyScalar(1500);
   fireBolt(tip, vel, false);
   spawnPart(tip, tmpV.set(0, 0, -SPEED), 0.06, 0.8, 2.6, glowTex, C(7, 1, 0.6), true);
+  spawnPart(tip, tmpV.set(0, 0, -SPEED), 0.045, 1.6, 0.6, glowTex, C(9, 7, 5), true);
   A.laser(state.gunSide ? 0.6 : -0.6, false); gunLight.intensity = 30; state.shots++;
 }
 function tryTorpedo() {
@@ -1665,7 +1787,7 @@ function portHit() {
   const P0 = new V3(0, 2, -L);
   explode(P0, 3.2); state.white = state.torpCamOn ? 0.18 : 0.55; state.shake += 2;
   for (let i = 0; i < 40; i++) spawnPart(P0, new V3(rand(-12, 12), rand(60, 160), rand(-12, 12)), rand(0.8, 1.6), 4, 18, fireTex, FIRE, true);
-  state.chainUntil = state.t + 3.5;
+  state.chainUntil = state.t + 6.8;
   setTimeout(() => radio('LANCER LEADER', "Direct hit! Pull up, Five! Get clear before she blows!"), 500);
 }
 
@@ -1894,12 +2016,70 @@ function updateEscape(dt) {
     const p = Math.random() < 0.5 ? new V3(rand(-18, 18), rand(2, TD), -L + rand(-250, 500)) : new V3(pick([-1, 1]) * rand(30, 300), TD + rand(2, 30), -L + rand(-400, 600));
     explode(p, rand(1.5, 3), { noLight: Math.random() < 0.5 });
   }
-  if (state.portHit && state.t - state.hitT > 3.2) state.white = Math.max(state.white, clamp((state.t - state.hitT - 3.2) / 0.8, 0, 1));
+  if (state.portHit && state.t - state.hitT > CHASE_END) state.white = Math.max(state.white, clamp((state.t - state.hitT - CHASE_END) / 0.8, 0, 1));
   if (state.portHit && state.t - state.hitT > 2.2 && !state.said.climb) { state.said.climb = true; playCustom('flyby', 0.7); }
-  if (state.portHit && state.t - state.hitT > 4.0) startFinale();
+  if (state.portHit) updateChase(dt, state.t - state.hitT);
+  if (state.portHit && state.t - state.hitT > CHASE_END + 0.8) startFinale();
 }
 
+// seconds after the torpedo hit: a fighter latches onto your tail, then Lancer Leader dives back in and shoots it off you
+const CHASE_END = 6.9;
+const chase = { foe: null, lead: null };
+function clearChase() {
+  if (chase.foe) world.remove(chase.foe.g); if (chase.lead) world.remove(chase.lead);
+  chase.foe = null; chase.lead = null;
+}
+function bez(a, b, c, d, u, out) { const iu = 1 - u; return out.set(0, 0, 0).addScaledVector(a, iu * iu * iu).addScaledVector(b, 3 * iu * iu * u).addScaledVector(c, 3 * iu * u * u).addScaledVector(d, u * u * u); }
+const LEAD_PATH = [new V3(-34, 60, -420), new V3(-12, 30, -140), new V3(4, 12, 10), new V3(10, 8, 90)];
+function updateChase(dt, k) {
+  const shipVel = tmpV3.set(0, rig.vy, -SPEED * (1 + state.escapeT * 0.35));
+  // the pursuer, tucked in behind you (look back in VR to see it)
+  if (k > 0.9 && k < 4.05 && !chase.foe) { chase.foe = makeRaider(); chase.foe.fire = 1.35; }
+  const foe = chase.foe;
+  if (foe) {
+    const settle = clamp((k - 0.9) / 0.8, 0, 1);
+    foe.g.position.copy(camera.localToWorld(tmpV.set(Math.sin(k * 1.7) * 6, 6 + Math.cos(k * 1.3) * 3, 95 - settle * 45)));
+    foe.g.quaternion.copy(camera.quaternion); foe.g.rotateZ(Math.sin(k * 1.7) * 0.4);
+    if (k > foe.fire && k < 4) {   // bursts that rip past the canopy
+      foe.fire = k + (Math.random() < 0.25 ? 0.5 : 0.16);
+      const from = foe.g.position.clone(), to = camera.localToWorld(tmpV.set(rand(-4.5, 4.5), rand(-3, 3.5), -12));
+      fireBolt(from, to.sub(from).normalize().multiplyScalar(620).add(shipVel), true);
+      if (!playCustom('enemy-blaster', 0.5, 90)) A.laser(0, true, 0.7);
+    }
+    if (k > 4.05) {   // Lancer Leader's shots land
+      const p = foe.g.position.clone(); explode(p, 2.2, { silent: !!SND.explosion }); playCustom('explosion', 1); playCustom('explosion-2', 0.6);
+      spawnDebris(p, 16, 30, 1.2, tmpV.copy(shipVel).multiplyScalar(1.15));   // wreckage tumbles past you
+      addGlint(1.2, 1, 0.6, 0.25); state.shake += 1.5; world.remove(foe.g); chase.foe = null;
+    }
+  }
+  // Lancer Leader: dives in head-on from far ahead, guns blazing over your canopy, then swings round onto your wing
+  if (k > 3.0 && !chase.lead) chase.lead = makeFighter();
+  const L2 = chase.lead;
+  if (L2) {
+    if (k < 4.35) {
+      const u = clamp((k - 3.0) / 1.35, 0, 1), p = bez(...LEAD_PATH, u, new V3()), q = bez(...LEAD_PATH, Math.min(1, u + 0.02), new V3());
+      L2.position.copy(camera.localToWorld(p)); L2.lookAt(camera.localToWorld(q)); L2.rotateY(Math.PI); L2.rotateZ(0.5);
+      if (k > 3.35 && k < 4.05 && (state.chaseShot || 0) < k) {
+        state.chaseShot = k + 0.09;
+        const tgt = (chase.foe ? chase.foe.g.position : camera.localToWorld(tmpV2.set(0, 6, 50))).clone();
+        for (const s of [-1, 1]) { const from = L2.localToWorld(tmpV.set(s * 6.1, 0.55, -3.5)); fireBolt(from.clone(), tgt.clone().sub(from).normalize().multiplyScalar(1500).add(shipVel), false); }
+        if (!playCustom('blaster', 0.45)) A.laser(0, false, 0.5);
+      }
+      if (!state.said.leadPass && k > 3.9) { state.said.leadPass = true; playCustom('flyby', 1); }
+    } else {
+      const u = clamp((k - 4.35) / 1.6, 0, 1), e = u * u * (3 - 2 * u);
+      const p = tmpV.set(lerp(10, -11, e), lerp(8, 2.5, e), lerp(90, -58, e)).add(tmpV2.set(Math.sin(k * 1.1) * 0.8, Math.cos(k * 0.9) * 0.6, 0));
+      L2.position.copy(camera.localToWorld(p)); L2.quaternion.copy(camera.quaternion); L2.rotateZ((1 - e) * 0.9 + Math.sin(k * 0.8) * 0.06);
+    }
+  }
+  // a couple of rounds connect: you feel it in the cockpit
+  for (const [at, key] of [[2.3, 'chaseHit1'], [3.1, 'chaseHit2']]) if (k > at && !state.said[key]) { state.said[key] = true; if (state.shields > 30) { state.invuln = 0; playerHit(6); } addGlint(0.6, 0.3, 1, 0.4); }
+  if (k > 1.3 && !state.said.tail) { state.said.tail = true; playCustom('alert', 0.5); radio('LANCER TWO', "Five! You've got a fighter on your tail!"); }
+  if (k > 2.6 && !state.said.coming) { state.said.coming = true; radio('LANCER LEADER', "Hang on, Five! I'm coming around!"); }
+  if (k > 4.4 && !state.said.clear) { state.said.clear = true; setTimeout(() => playCustom('droid', 0.6), 400); radio('LANCER LEADER', "Got him! You're clear, Five. Now get out of there!"); }
+}
 function startFinale() {
+  clearChase(); resetStationFX();
   state.phase = 'finale'; state.finaleT = 0; state.white = 1;
   world.visible = false; finale.visible = true; scene.fog = null; dust.visible = false;
   for (const b of bolts) scene.remove(b.m); bolts.length = 0;
@@ -1914,10 +2094,12 @@ function stationBoom() {
   shock.visible = true; shock.scale.setScalar(700); shock.material.opacity = 1;
   shock2.visible = true; shock2.scale.setScalar(500); shock2.material.opacity = 1; shockGlow.visible = true;
   slowMo(0.3, 1.1);
-  for (let i = 0; i < 170; i++) { const d = new V3().randomDirection(); spawnPart(d.clone().multiplyScalar(rand(0, 350)), d.multiplyScalar(rand(150, 750)), rand(1.5, 4), rand(80, 200), rand(400, 900), fireTex, C(3, 1.6, 0.7).multiplyScalar(rand(0.6, 1.2)), true); }
+  for (let i = 0; i < 30; i++) { const d = new V3().randomDirection(); spawnPart(d.clone().multiplyScalar(rand(0, 350)), d.multiplyScalar(rand(150, 750)), rand(1.5, 3), rand(80, 200), rand(300, 700), fireTex, C(0.9, 0.45, 0.2).multiplyScalar(rand(0.6, 1.2)), true); }
+  plasma.forEach((o, i) => { o.visible = true; o.scale.setScalar(600); o.rotation.set(rand(0, 6), rand(0, 6), 0); });
+  startWreck();
   for (let i = 0; i < 110; i++) { const d = new V3().randomDirection(); spawnPart(ZERO, d.multiplyScalar(rand(800, 1900)), rand(1.5, 3), 12, 4, glowTex, C(6, 4, 2), true); }
   for (let i = 0; i < 40; i++) { const d = new V3().randomDirection(); spawnPart(d.clone().multiplyScalar(500), d.multiplyScalar(rand(60, 200)), rand(4, 7), 200, 900, smokeTex, C(0.25, 0.2, 0.2), false); }
-  finaleLight.intensity = 60; state.shake = 3.2; state.white = 0.9;
+  finaleLight.intensity = 9; state.shake = 3.2; state.white = 0.55;
   A.bigBoom();
 }
 function updateFinale(dt) {
@@ -1925,11 +2107,34 @@ function updateFinale(dt) {
   stationGroup.rotation.y += dt * 0.03;
   camera.position.copy(finaleStart).addScaledVector(finaleDir, ft * 70);
   camera.lookAt(0, 0, 0); camera.rotateZ(Math.sin(ft * 0.4) * 0.06);
+  if (!state.boom) {   // death throes: fractures glow, fires burst from the hull, the whole station shudders
+    const u = clamp((ft - 1.2) / 2.2, 0, 1);
+    crackShell.material.opacity = u * u * (0.5 + Math.random() * 0.2);
+    stationMat.emissive.setRGB(1, 1 - u * 0.55, 1 - u * 0.85); stationMat.emissiveIntensity = 2.2 + u * u * 4 * (0.8 + Math.random() * 0.4);
+    if (ft > 1.6 && Math.random() < dt * (2 + u * 6)) surfaceBurst(Math.random() < 0.25);
+    state.shake = Math.max(state.shake, u * 0.5);
+    finaleLight.intensity = u * 2;
+  }
   if (!state.boom && ft > 3.4) stationBoom();
   if (state.boom) {
     const bt = ft - state.boomT;
-    fireball.scale.setScalar(Math.min(1, bt / 0.5) * 3600 + 10); fireball.material.opacity = clamp(1 - (bt - 0.3) / 1.5, 0, 1);
-    stationGroup.visible = bt < 0.25;
+    fireball.scale.setScalar(Math.min(1, bt / 0.25) * 2000 + 10); fireball.material.opacity = clamp(1 - (bt - 0.05) / 0.45, 0, 1);   // the initial white flash
+    stationGroup.visible = bt < 0.12;
+    // three nested plasma shells: they balloon out fast, then slow, churn, cool from white to deep red and tear into wisps
+    const grow = [1.0, 0.78, 0.55];
+    plasma.forEach((o, i) => {
+      const r = 600 + grow[i] * 2300 * (1 - Math.exp(-bt * (1.6 - i * 0.3)));
+      o.scale.setScalar(r); o.rotation.y += dt * (0.05 + i * 0.03);
+      o.material.uniforms.time.value = state.finaleT * (1 + i * 0.4); o.material.uniforms.age.value = clamp(bt / (6.5 - i * 1.2), 0, 1);
+      o.visible = bt < 6.5 - i * 1.2;
+    });
+    if (bt < 1.8 && Math.random() < dt * 6) {   // secondary blasts flicker inside the cloud
+      const p = tmpV.randomDirection().multiplyScalar(rand(200, 1200));
+      spawnPart(p, ZERO, 0.3, 100, 450, glowTex, C(3, 2, 1.2), true);
+    }
+    updateWreck(dt, bt);
+    // the screen glow would turn all this light into a white haze, so it backs off while the station goes up
+    bloom.threshold = lerp(bloom.threshold, 1.5, damp(6, dt)); bloom.strength = lerp(bloom.strength, 0.45, damp(6, dt));
     // the shockwave: a fast bright ring and a slower blue one, rolling outward until the first one sweeps past you
     const camD = camera.position.length(), r1 = 700 + bt * 1500 + bt * bt * 260, r2 = 500 + bt * 1050;
     shock.scale.setScalar(r1); shock.material.opacity = clamp(1.15 - r1 / (camD * 1.6), 0, 1);
@@ -2218,10 +2423,11 @@ function update(dt) {
   guideMat.color.setRGB(5, 2.6, 0.6).multiplyScalar(0.4 + 0.6 * ((Math.sin(time * 5 - (rig.z + L) * 0.01) + 1) / 2));
   portGlowMat.color.setRGB(2.5, 0.9, 0.3).multiplyScalar(0.7 + Math.sin(time * 3) * 0.3);
   for (const l of expLights) l.intensity *= Math.exp(-7 * dt);
+  for (const l of impactLights) l.intensity *= Math.exp(-18 * dt);
   gunLight.intensity *= Math.exp(-22 * dt);
   blinkT -= dt; if (blinkT <= 0) { blinkT = 0.25; const b = pick(buttons); b.material = b.material === btnOff ? b.userData.on : btnOff; }
   state.dmg *= Math.exp(-2.5 * dt);
-  state.white = Math.max(0, state.white - dt * (state.phase === 'finale' ? 0.9 : 1.5) * (state.phase === 'escape' && state.portHit && state.t - state.hitT > 3.2 ? 0 : 1));
+  state.white = Math.max(0, state.white - dt * (state.phase === 'finale' ? 0.9 : 1.5) * (state.phase === 'escape' && state.portHit && state.t - state.hitT > CHASE_END ? 0 : 1));
 
   // sky follows camera (it's "at infinity")
   sky.position.copy(camera.position); stars.position.copy(camera.position);
@@ -2543,6 +2749,19 @@ function drawHUD() {
 
 // ============================================================ main loop
 function updateShipDamage(dt) {
+  // the worse the shields, the more the cockpit shows it
+  const sh = state.shields, flying = state.phase === 'trench' || state.phase === 'escape';
+  for (const c of CRACKS) if (!c.m.visible && sh < c.at && flying) {
+    c.m.visible = true; playCustom('hit-2', 0.7); A.hit(); state.shake += 0.8; addGlint(0.8, 1, 1, 1);
+    for (let i = 0; i < 10; i++) spawnPart(tmpV2.copy(c.m.position).applyMatrix4(camera.matrixWorld), tmpV.randomDirection().multiplyScalar(rand(2, 6)).add(SHIP_VEL), rand(0.15, 0.35), 0.05, 0.01, glowTex, C(3, 3, 3.2), true);
+  }
+  const crit = clamp((40 - sh) / 40, 0, 1);
+  // shorting consoles throw sparks now and then; screens and cabin lights stutter
+  if (flying && crit > 0 && Math.random() < dt * (0.4 + crit * 2.2)) state.cockpitSparks = Math.max(state.cockpitSparks || 0, rand(0.1, 0.3));
+  const fl = crit > 0 && Math.random() < crit * 0.35 ? rand(0.05, 0.5) : 1;
+  tgtScreen.material.color.setScalar(1.6 * fl); gaugeScreens.forEach(m => m.material.color.setScalar(1.4 * (Math.random() < crit * 0.2 ? rand(0, 0.4) : 1)));
+  cockFill.intensity = 0.6 * fl;
+  alarmLight.intensity = sh < 25 && flying ? (Math.sin(time * 9) > 0 ? 2.2 : 0.15) : 0;
   if (state.phase !== 'trench' && state.phase !== 'escape') return;
   const hurt = clamp((45 - state.shields) / 45, 0, 1), smoking = Math.max(hurt, (state.smokeT || 0) > 0 ? 0.5 : 0);
   state.smokeT = Math.max(0, (state.smokeT || 0) - dt);
@@ -2593,7 +2812,7 @@ window.__ready = true;
 document.getElementById('loadMsg').textContent = 'Ready. Click a button to start (this also turns on the sound).';
 document.getElementById('bPlay').disabled = false; document.getElementById('bDemo').disabled = false; document.getElementById('bVR').disabled = false;
 // test hooks (used for checking phases quickly)
-window.__dbg = { raiders, turrets, vrPreview: (on = true) => { vrSim = on; setVRMode(on); xrCam.aspect = innerWidth / innerHeight; xrCam.updateProjectionMatrix(); hud.style.visibility = on ? 'hidden' : ''; }, xrCam, shipRig, SND, A, playCustom, radioClip, renderer, sun, wings, squadron, camera, scene, bolts, parts, reset: () => reset(), hit: () => playerHit(8), crash: () => playerCrash(), boom: (z) => explode(new V3(0, 20, rig.z - (z || 120)), 1.5), state, rig, L, INTRO, finale: () => { state.phase = 'escape'; startFinale(); }, jump: t => {
+window.__dbg = { raiders, turrets, chase, CRACKS, bloom, grade, speedFX, finaleGroup: finale, plasma, wreck, fireball, shock, shock2, shockGlow, finaleLight, vrPreview: (on = true) => { vrSim = on; setVRMode(on); xrCam.aspect = innerWidth / innerHeight; xrCam.updateProjectionMatrix(); hud.style.visibility = on ? 'hidden' : ''; }, xrCam, shipRig, SND, A, playCustom, radioClip, renderer, sun, wings, squadron, camera, scene, bolts, parts, reset: () => reset(), hit: () => playerHit(8), crash: () => playerCrash(), boom: (z) => explode(new V3(0, 20, rig.z - (z || 120)), 1.5), state, rig, L, INTRO, finale: () => { state.phase = 'escape'; startFinale(); }, jump: t => {
   state.t = t; state.phase = 'trench'; rig.z = -SPEED * (t - INTRO); rig.prevZ = rig.z;
   while (state.radioIdx < RADIO.length && RADIO[state.radioIdx][0] < t) state.radioIdx++;
   while (state.droneIdx < DRONE_TIMES.length && DRONE_TIMES[state.droneIdx] < t) state.droneIdx++;
