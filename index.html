@@ -86,6 +86,8 @@
 
 <script type="module">
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -531,50 +533,121 @@ function spawnObstacle(type, z) {
 }
 
 // ============================================================ turrets
-const turretMat = new THREE.MeshStandardMaterial({ ...PBR, color: 0x5c6168, metalness: 0.75 });
-const turretBaseGeo = new THREE.CylinderGeometry(2.6, 3.4, 3.2, 12);
-const turretHeadGeo = new THREE.BoxGeometry(4.6, 3, 4.6);
-const barrelGeo = new THREE.CylinderGeometry(0.32, 0.32, 6.5, 8); barrelGeo.rotateX(Math.PI / 2); barrelGeo.translate(0, 0, 3.6);
-const eyeMat = new THREE.MeshBasicMaterial({ color: C(5, 0.6, 0.2) });
-const eyeGeo = new THREE.BoxGeometry(2.6, 0.5, 0.3);
-function spawnTurret(x, y, z, mount) {
-  const g = new THREE.Group(); g.position.set(x, y, z);
-  if (mount === 'L') g.rotation.z = -Math.PI / 2; else if (mount === 'R') g.rotation.z = Math.PI / 2;
-  const base = new THREE.Mesh(turretBaseGeo, turretMat); base.position.y = 1.6; g.add(base);
-  const head = new THREE.Group(); head.position.y = 4.4; g.add(head);
-  head.add(new THREE.Mesh(turretHeadGeo, turretMat));
-  for (const bx of [-1.1, 1.1]) { const b = new THREE.Mesh(barrelGeo, turretMat); b.position.x = bx; head.add(b); }
-  const eye = new THREE.Mesh(eyeGeo, eyeMat); eye.position.set(0, 0.6, 2.35); head.add(eye);
-  g.traverse(m => { if (m.isMesh) m.castShadow = m.receiveShadow = true; });
+// Shared, batched geometry keeps the extra armor panels and lights inexpensive.
+const armor = 0xc1cbd2, steel = 0x66778b, graphite = 0x222b38, vermilion = 0xe44223;
+const plating = new THREE.MeshStandardMaterial({ vertexColors:true, map:panelTex, roughness:0.43, metalness:0.48, envMapIntensity:1.2 });
+// Retain some reflected light on the hull even in the trench's deepest shadows.
+plating.onBeforeCompile = shader => {
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <map_fragment>', 'diffuseColor.rgb *= 0.62 + 0.63 * texture2D(map, vMapUv).rgb;')
+    .replace('#include <emissivemap_fragment>',
+    '#include <emissivemap_fragment>\n totalEmissiveRadiance += diffuseColor.rgb * vec3(0.46,0.52,0.62);');
+};
+const runningLights = new THREE.MeshBasicMaterial({ vertexColors:true });
+const scarlet = C(2.1,0.08,0.025), hot = C(3,0.62,0.08);
+function modelKit() {
+  const batches = [[],[]];
+  function part(geo, color, x,y,z, rx=0,ry=0,rz=0) {
+    geo.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rx,ry,rz)));
+    geo.translate(x,y,z);
+    // Use only a small section of the station atlas per armor plate.
+    scaleUV(geo,0.24,0.24);
+    const lit = !!color.isColor, tint = lit ? color : new THREE.Color(color);
+    const colors = new Float32Array(geo.attributes.position.count * 3);
+    for (let i=0; i<colors.length; i+=3) tint.toArray(colors,i);
+    geo.setAttribute('color',new THREE.BufferAttribute(colors,3));
+    batches[+lit].push(geo.index ? geo.toNonIndexed() : geo);
+  }
+  const box = (color,x,y,z,w,h,d,...rot) => part(new THREE.BoxGeometry(w,h,d),color,x,y,z,...rot);
+  const drum = (color,x,y,z,a,b,h,n=12,rx=0) => part(new THREE.CylinderGeometry(a,b,h,n),color,x,y,z,rx);
+  const pod = (color,x,y,z,w,h,d) => part(new THREE.SphereGeometry(1,12,8).scale(w,h,d),color,x,y,z);
+  function finish() {
+    const group = new THREE.Group();
+    batches.forEach((parts,i) => {
+      if (!parts.length) return;
+      const geo = mergeGeometries(parts);
+      geo.userData.shared = true;
+      const mesh = new THREE.Mesh(geo,i ? runningLights : plating);
+      mesh.castShadow = mesh.receiveShadow = !i;
+      group.add(mesh);
+    });
+    return group;
+  }
+  const shell = (color,x,y,z,w,h,d,r,...rot) => part(new RoundedBoxGeometry(w,h,d,1,r),color,x,y,z,...rot);
+  return {box,drum,pod,shell,finish};
+}
+const towerFoot = (() => {
+  const {box,drum,finish} = modelKit();
+  drum(graphite,0,0.4,0,3.8,4,0.8);
+  drum(steel,0,1.5,0,2.75,3.55,1.6);
+  drum(vermilion,0,2.35,0,2.85,2.85,0.35);
+  drum(graphite,0,2.8,0,2.55,2.9,0.62);
+  for (let i=0;i<8;i++) {
+    const a=i*Math.PI/4;
+    box(armor,3.1*Math.sin(a),1.38,3.1*Math.cos(a),0.7,1.6,0.65,0,a);
+  }
+  return finish();
+})();
+const towerCrown = (() => {
+  const {box,drum,shell,finish} = modelKit();
+  shell(graphite,0,0,0,5.6,3.15,4.8,0.54);
+  shell(steel,0,1.6,-0.25,4.6,0.5,3.65,0.2);
+  for (let i=0;i<6;i++) box(graphite,0,1.87,-1.65+i*0.38,2.7,0.08,0.17);
+  box(armor,0,1.3,1.92,4.8,0.65,1.4,0.32);
+  box(scarlet,0,0.66,2.48,3.55,0.5,0.2);
+  box(hot,0,0.66,2.61,1.15,0.28,0.08);
+  for (const s of [-1,1]) {
+    shell(armor,s*2.55,0.1,0,1.46,3.28,4.15,0.39,0,0,-s*0.12);
+    box(steel,s*3.28,-0.85,0,0.21,0.6,3.06,0,0,-s*0.12);
+    box(vermilion,s*3.2,0.75,-1.15,0.18,1.54,0.47,0,0,-s*0.12);
+    box(vermilion,s*2.6,0.1,2.1,0.93,2.4,0.14,0,0,-s*0.12);
+    for (let i=0;i<3;i++) box(graphite,s*3.29,0.4-i*0.45,0,0.16,0.22,2.7);
+    const x=s*1.43;
+    drum(steel,x,-0.32,2.75,0.69,0.86,1.55,10,Math.PI/2);
+    for (const z of [3.5,3.84,4.18,5.88]) drum(steel,x,-0.32,z,0.53,0.53,0.14,10,Math.PI/2);
+    drum(graphite,x,-0.32,4.9,0.38,0.48,3.3,10,Math.PI/2);
+    drum(armor,x,-0.32,6.35,0.48,0.51,0.85,10,Math.PI/2);
+    drum(graphite,x,-0.32,6.8,0.36,0.36,0.08,10,Math.PI/2);
+    box(scarlet,s*2.64,0.95,2.24,0.84,0.4,0.18);
+  }
+  return finish();
+})();
+function spawnTurret(x,y,z,mount) {
+  const g = towerFoot.clone(), head = towerCrown.clone();
+  g.position.set(x,y,z); g.scale.setScalar(1.32);
+  if (mount === 'L') g.rotation.z = -Math.PI/2; else if (mount === 'R') g.rotation.z = Math.PI/2;
+  head.position.y = 4.64; g.add(head);
   world.add(g); g.updateMatrixWorld(true);
-  const t = { g, head, pos: new V3(), alive: true, cool: rand(0.3, 1.6), hp: 2, smoke: 0, mount };
-  head.getWorldPosition(t.pos);
+  const t = { g, head, pos: head.getWorldPosition(new V3()), alive:true, cool:rand(0.3,1.6), hp:2, smoke:0, mount };
   turrets.push(t); return t;
 }
 
-// ============================================================ drones (enemy interceptors, original design)
-const droneMat = new THREE.MeshStandardMaterial({ color: 0x3b3f46, roughness: 0.25, metalness: 0.9, envMapIntensity: 1.2 });
-const droneWingMat = new THREE.MeshStandardMaterial({ color: 0x2a2d33, roughness: 0.6, metalness: 0.5, map: panelTex });
-const droneEyeMat = new THREE.MeshBasicMaterial({ color: C(6, 0.4, 0.2) });
-const droneEngMat = new THREE.MeshBasicMaterial({ color: C(1.5, 2.5, 6) });
-const droneBody = new THREE.SphereGeometry(2.1, 16, 12);
-const droneWing = new THREE.BoxGeometry(7.5, 0.35, 3.2);
-const droneFin = new THREE.BoxGeometry(0.4, 3.6, 2.6);
-const droneEye = new THREE.CircleGeometry(0.9, 16);
-const droneEng = new THREE.BoxGeometry(0.7, 0.7, 0.3);
-for (const geo of [droneBody, droneWing, droneFin, droneEye, droneEng]) geo.userData.shared = true;
-function spawnDrone(z, x0, y0) {
-  const g = new THREE.Group();
-  g.add(new THREE.Mesh(droneBody, droneMat));
-  for (const s of [-1, 1]) {
-    const w = new THREE.Mesh(droneWing, droneWingMat); w.position.set(s * 4.6, 0, -0.6); w.rotation.set(0, s * 0.45, s * -0.25); g.add(w);
-    const f = new THREE.Mesh(droneFin, droneWingMat); f.position.set(s * 8.1, -0.9, -2.2); f.rotation.z = s * 0.2; g.add(f);
-    const e = new THREE.Mesh(droneEng, droneEngMat); e.position.set(s * 1.2, 0, -2.05); g.add(e);
+// Interceptors face the player. A segmented shell surrounds the red optic.
+const interceptor = (() => {
+  const {box,drum,pod,finish} = modelKit();
+  pod(graphite,0,0,0,2.55,2.15,3.25);
+  pod(armor,0,0.84,-0.3,2.38,1.67,2.92);
+  drum(steel,0,0,2.6,1.67,1.94,1.4,12,Math.PI/2);
+  drum(graphite,0,0,3.38,1.43,1.5,0.28,12,Math.PI/2);
+  pod(scarlet,0,0,3.54,1.15,0.77,0.32);
+  pod(hot,0,0,3.8,0.55,0.42,0.15);
+  for (const s of [-1,1]) {
+    box(steel,s*4.45,-0.35,-0.65,7.1,1.04,3.32,0,s*0.46,-s*0.25);
+    box(armor,s*4.6,0.03,-0.28,6.4,0.7,3.13,0,s*0.46,-s*0.25);
+    box(vermilion,s*5.8,-0.26,-0.77,1.15,0.87,3.23,0,s*0.46,-s*0.25);
+    box(graphite,s*7.54,-1.1,-2.16,1,4.9,3.28,0.27,0,s*0.34);
+    box(armor,s*7.54,-1.08,-1.68,1.1,4.1,2.7,0.27,0,s*0.34);
+    box(scarlet,s*7.61,-1.15,-0.16,0.55,2.88,0.24,0.27,0,s*0.34);
+    drum(graphite,s*3.18,0,-0.4,0.91,1,4.74,10,Math.PI/2);
+    drum(steel,s*3.18,0,1.8,1,1,0.68,10,Math.PI/2);
+    drum(graphite,s*3.18,0,2.16,0.7,0.7,0.1,10,Math.PI/2);
   }
-  const eye = new THREE.Mesh(droneEye, droneEyeMat); eye.position.z = 2.08; g.add(eye);
-  g.traverse(m => { if (m.isMesh) m.castShadow = true; });
-  g.position.set(x0, y0, z); world.add(g);
-  drones.push({ g, alive: true, x0, y0, ph: rand(0, 6), cool: rand(0.5, 1.2) });
+  const g = finish(); g.scale.setScalar(1.23); return g;
+})();
+function spawnDrone(z,x0,y0) {
+  const g = interceptor.clone();
+  g.position.set(x0,y0,z); world.add(g);
+  drones.push({ g, alive:true, x0,y0, ph:rand(0,6), cool:rand(0.5,1.2) });
 }
 
 function updateSpeedFX() {
@@ -597,27 +670,37 @@ function updateSpeedFX() {
 
 // ============================================================ raiders: enemy fighters that drop in ahead of you (original design)
 const raiders = [];
-const raiderGlowMat = new THREE.SpriteMaterial({ map: glowTex, color: C(0.4, 1.6, 0.6), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
-const raiderGeo = { body: new THREE.BoxGeometry(1.7, 1.1, 8.5), nose: new THREE.ConeGeometry(0.95, 3.4, 6), wing: new THREE.BoxGeometry(6.4, 0.22, 2.2), fin: new THREE.BoxGeometry(0.25, 2.4, 2.4), eng: new THREE.CylinderGeometry(0.55, 0.65, 2.6, 10), ring: new THREE.CircleGeometry(0.5, 12) };
-Object.values(raiderGeo).forEach(g => g.userData.shared = true);
-const raiderRingMat = new THREE.MeshBasicMaterial({ color: C(0.5, 1.8, 0.7) });
-const raiderHull = new THREE.MeshStandardMaterial({ color: 0x5a6068, roughness: 0.35, metalness: 0.75, map: panelTex, envMapIntensity: 1.8, emissive: 0x1c2024 });
-const raiderStripe = new THREE.MeshStandardMaterial({ color: 0x3f8a4c, roughness: 0.5, metalness: 0.2, emissive: 0x0f3518 });
-const raiderStripeGeo = new THREE.BoxGeometry(4.2, 0.25, 0.3); raiderStripeGeo.userData.shared = true;
-function makeRaider() {
-  const g = new THREE.Group(), add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; g.add(m); return m; };
-  add(raiderGeo.body, raiderHull, 0, 0, 0);
-  const n = add(raiderGeo.nose, raiderHull, 0, 0, -5.9); n.rotation.x = -Math.PI / 2;
-  const glow = [];
-  for (const s of [-1, 1]) {
-    const w = add(raiderGeo.wing, raiderHull, s * 3.6, -0.35, 0.9); w.rotation.set(0, s * -0.38, s * -0.32);   // forward-swept, drooping wings
-    const st = add(raiderStripeGeo, raiderStripe, s * 3.9, -0.3, 1.9); st.rotation.set(0, s * -0.38, s * -0.32);   // green enemy markings on the trailing edges
-    const f = add(raiderGeo.fin, droneWingMat, s * 6.4, -1.4, -0.4); f.rotation.z = s * 0.3;
-    const e = add(raiderGeo.eng, droneMat, s * 1.4, 0.15, 3.2); e.rotation.x = Math.PI / 2;
-    const r = add(raiderGeo.ring, raiderRingMat, s * 1.4, 0.15, 4.52);
-    const sp = new THREE.Sprite(raiderGlowMat); sp.position.set(s * 1.4, 0.15, 4.9); sp.scale.setScalar(1.5); g.add(sp); glow.push(sp);
+const raiderGlowMat = new THREE.SpriteMaterial({ map: glowTex, color:C(0.76,0.16,0.03), blending:THREE.AdditiveBlending, depthWrite:false, transparent:true });
+const raiderModel = (() => {
+  const {box,drum,pod,finish} = modelKit();
+  pod(steel,0,0,-0.9,1.5,1.1,6.3);
+  pod(0x172536,0,0.92,-1.8,0.87,0.83,2.7);
+  box(armor,0,1.05,1.2,1.12,0.6,3.75);
+  for (const s of [-1,1]) {
+    box(steel,s*3.35,-0.35,0.83,6.9,0.66,3.35,0,-s*0.37,-s*0.32);
+    box(armor,s*3.6,-0.12,0.85,6.5,0.43,3.2,0,-s*0.37,-s*0.32);
+    box(vermilion,s*5.27,-0.72,1.46,1.02,0.71,3.39,0,-s*0.37,-s*0.32);
+    box(graphite,s*6.34,-1.22,2.1,0.56,2.7,2.86,0.3,0,s*0.29);
+    box(scarlet,s*6.34,-1.22,3.6,0.3,1.82,0.1,0.3,0,s*0.29);
+    box(steel,s*2.62,1.18,2.22,0.29,3.38,2.3,0.4,0,-s*0.48);
+    box(vermilion,s*3.27,2.38,2.8,0.33,0.65,2.33,0.4,0,-s*0.48);
+    const x=s*1.54;
+    drum(armor,x,0.1,0.77,1.03,0.66,5.4,12,Math.PI/2);
+    drum(graphite,x,0.1,3.63,0.84,1.08,1.5,12,Math.PI/2);
+    drum(steel,x,0.1,4.3,0.88,0.93,0.42,12,Math.PI/2);
+    drum(scarlet,x,0.1,4.53,0.72,0.72,0.08,12,Math.PI/2);
+    drum(hot,x,0.1,4.6,0.44,0.44,0.1,12,Math.PI/2);
+    for (let i=0;i<4;i++) box(graphite,s*1.54,1.06,2.1+i*0.3,0.78,0.1,0.14);
   }
-  g.scale.setScalar(1.8); world.add(g); return { g, glow };
+  const g = finish(); g.scale.setScalar(2.1); return g;
+})();
+function makeRaider() {
+  const g = raiderModel.clone(), glow = [];
+  for (const s of [-1,1]) {
+    const sp = new THREE.Sprite(raiderGlowMat); sp.position.set(s*1.54,0.1,4.93);
+    sp.scale.setScalar(1.5); g.add(sp); glow.push(sp);
+  }
+  world.add(g); return {g,glow};
 }
 function spawnRaiders(n) {
   for (let i = 0; i < n; i++) {
@@ -1429,7 +1512,7 @@ const boltGeo = new THREE.CylinderGeometry(0.17, 0.17, 1, 6); boltGeo.rotateX(Ma
 const pBoltMat = new THREE.MeshBasicMaterial({ color: C(16, 11, 9), fog: false });
 const boltSheathGeo = new THREE.CylinderGeometry(0.38, 0.3, 1.02, 8); boltSheathGeo.rotateX(Math.PI / 2);
 const pSheathMat = new THREE.MeshBasicMaterial({ color: C(9, 1.1, 0.6), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
-const eSheathMat = new THREE.MeshBasicMaterial({ color: C(0.35, 3.2, 0.5), transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const eSheathMat = new THREE.MeshBasicMaterial({ color: C(0.25, 2.1, 0.36), transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
 const boltGlowGeo = new THREE.CylinderGeometry(0.95, 0.7, 1.12, 8); boltGlowGeo.rotateX(Math.PI / 2);
 const pGlowMat = new THREE.MeshBasicMaterial({ color: C(2, 0.18, 0.1), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
 const eGlowMat = new THREE.MeshBasicMaterial({ color: C(0.08, 0.7, 0.12), transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
@@ -1438,7 +1521,7 @@ function updateBoltLights() {   // the nearest bolts cast colored light on the t
   const near = bolts.filter(b => Math.abs(b.m.position.z - camera.position.z) < 320).sort((a, b) => a.m.position.distanceToSquared(camera.position) - b.m.position.distanceToSquared(camera.position));
   boltLights.forEach((l, i) => { const b = near[i]; if (!b || lowQuality) { l.intensity = 0; return; } l.position.copy(b.m.position); l.color.set(b.enemy ? 0x40ff60 : 0xff3020); l.intensity = b.enemy ? 90 : 420; });
 }
-const eBoltMat = new THREE.MeshBasicMaterial({ color: C(3.5, 6, 3.5), fog: false });
+const eBoltMat = new THREE.MeshBasicMaterial({ color: C(1.65, 4.5, 1.65), fog: false });
 const bolts = [];
 function fireBolt(from, vel, enemy) {
   const m = new THREE.Mesh(boltGeo, enemy ? eBoltMat : pBoltMat);
@@ -1459,9 +1542,9 @@ function updateBolts(dt) {
       if (t.alive && segPointDist(b.prev, p, t.pos) < 6) { wingKill(t); dead = true; }
       else if (t.gantry && segPointDist(b.prev, p, t.pos) < 6) { sparks(p); dead = true; }
     } else if (!b.enemy) {
-      for (const t of turrets) if (t.alive && segPointDist(b.prev, p, t.pos) < 5) { damageTurret(t, p); dead = true; break; }
-      if (!dead) for (const d of drones) if (d.alive && segPointDist(b.prev, p, d.g.position) < 5.5) { killDrone(d); state.hits++; state.lastHit = time; dead = true; break; }
-      if (!dead) for (const r of raiders) if (r.alive && r.t > (state.autopilotOn ? 5.5 : 0) && segPointDist(b.prev, p, r.g.position) < 6.5) { hitRaider(r, p.clone()); dead = true; break; }
+      for (const t of turrets) if (t.alive && segPointDist(b.prev, p, t.pos) < (t.big ? 8 : 5.6)) { damageTurret(t, p); dead = true; break; }
+      if (!dead) for (const d of drones) if (d.alive && segPointDist(b.prev, p, d.g.position) < 6.6) { killDrone(d); state.hits++; state.lastHit = time; dead = true; break; }
+      if (!dead) for (const r of raiders) if (r.alive && r.t > (state.autopilotOn ? 5.5 : 0) && segPointDist(b.prev, p, r.g.position) < 7.5) { hitRaider(r, p.clone()); dead = true; break; }
       if (!dead && state.phase === 'trench') {
         if (p.y < 0 && Math.abs(p.x) < HW) { p.y = 0; sparks(p, tmpV3.set(0, 1, 0)); dead = true; }
         else if (Math.abs(p.x) > HW && p.y < TD) { p.x = Math.sign(p.x) * HW; sparks(p, tmpV3.set(-Math.sign(p.x), 0, 0)); dead = true; }
@@ -1938,7 +2021,8 @@ function computeTargets() {
   const consider = (pos, kind, unit) => {
     const ahead = rig.z - pos.z; if (ahead < (kind === 'raider' ? 50 : 70) || ahead > 900 || Math.abs(pos.x) > 70) return;
     tmpV.copy(pos).project(camera); if (tmpV.z > 1 || Math.abs(tmpV.x) > 1.05 || Math.abs(tmpV.y) > 1.05) return;
-    const margin = clamp((kind === 'raider' ? 8500 : 4500) / ahead, 29, 82) / 500;
+    const radius = clamp((kind === 'raider' ? 11800 : kind === 'drone' ? 8600 : unit.big ? 8000 : 4800) / ahead, 17, 180);
+    const margin = Math.max(29, radius) / 500;
     if (cover.some(({p,depth,radius}) => depth < ahead &&
       Math.hypot((tmpV.x-p.x)*camera.aspect, tmpV.y-p.y) < radius + margin)) return;
     // Don't offer a lock through a solid barrier.
@@ -1949,7 +2033,7 @@ function computeTargets() {
     const ndc = new THREE.Vector2(tmpV.x, tmpV.y);
     // Bias toward the current lock to prevent jitter between adjacent towers.
     const d = ndc.distanceTo(aim) * (pos === previous ? 0.78 : 1);
-    const tg = { ndc, ahead, pos, kind, unit, locked: false }; hudTargets.push(tg);
+    const tg = { ndc, ahead, pos, kind, unit, radius, locked: false }; hudTargets.push(tg);
     if (d < best) { best = d; lockTarget = pos; tg.locked = true; hudTargets.forEach(h => { if (h !== tg) h.locked = false; }); }
     const rank = kind === 'raider' ? ahead - 1000 : ahead;   // the autopilot gunner goes for raiders first
     if (ahead > (kind === 'raider' ? 50 : 160) && ahead < 720 && Math.abs(tmpV.x) < 0.9 && Math.abs(tmpV.y) < 0.85 && rank < bestAutoD) { bestAutoD = rank; bestAuto = tg; }
@@ -2397,7 +2481,7 @@ const squadron = [new V3(-95, 30, -210), new V3(130, 12, -270), new V3(-170, -18
 const crossers = [];
 const scripted = { flak: null, fall: null };
 const EVENTS = [
-  [20, () => { const t = spawnTurret(HW + 10, TD, zAt(FLAK_T), 'top'); t.g.scale.setScalar(2.3); t.big = true; t.hp = 8; t.g.updateMatrixWorld(true); t.head.getWorldPosition(t.pos); scripted.flak = t; }],
+  [20, () => { const t = spawnTurret(HW + 10, TD, zAt(FLAK_T), 'top'); t.g.scale.setScalar(2.55); t.big = true; t.hp = 8; t.g.updateMatrixWorld(true); t.head.getWorldPosition(t.pos); scripted.flak = t; }],
   [30, () => { scripted.fall = spawnObstacle('fall', zAt(FALL_T)); }],
   [33.6, () => { wings[1].gantryShots = 6; }],
   [35, () => { const o = scripted.fall; if (o) o.falling = 0.001; }],
@@ -2766,6 +2850,51 @@ function rating() {
   return c === 1 && state.qtePerfect >= state.qteTotal * 0.6 && sk === 2 ? 'ACE PILOT' : c >= 0.85 && sk >= 1 ? 'SQUADRON VETERAN' : c >= 0.6 && sk >= 1 ? 'FLIGHT OFFICER' : 'CADET';
 }
 function font2(px, fam, u) { return `${Math.round(px * u)}px '${fam}', monospace`; }
+// Render three identification views once. No extra camera pass during flight.
+const contactImages = {};
+function buildContactImages() {
+  const preview = new THREE.Scene();
+  preview.background = new THREE.Color(0x081524);
+  preview.environment = scene.environment;
+  const key = new THREE.DirectionalLight(0xffedd7,3.4);
+  key.position.set(4,6,4);
+  const rim = new THREE.DirectionalLight(0x8bcaff,4);
+  rim.position.set(-3,2,-4);
+  preview.add(key,rim,new THREE.HemisphereLight(0xdeefff,0x736583,1.2));
+  const tower = towerFoot.clone(), head = towerCrown.clone();
+  head.position.y = 4.64; tower.add(head); tower.position.y = -3.3;
+  const oldViewport = renderer.getViewport(new THREE.Vector4());
+  const width = Math.min(512,glCanvas.width,glCanvas.height*2) & ~1;
+  if (width < 2) return;
+  const pr = renderer.getPixelRatio();
+  renderer.setViewport(0,0,width/pr,width/(2*pr));
+  for (const [kind,model,span,angle] of [
+    ['turret',tower,19,0.71],['drone',interceptor.clone(),19,0.34],['raider',raiderModel.clone(),16,0.46]
+  ]) {
+    model.scale.setScalar(1); preview.add(model);
+    const cam = new THREE.OrthographicCamera(-span/2,span/2,span/4,-span/4,0.1,100);
+    cam.position.set(Math.sin(angle)*30,kind==='turret'?8:13,Math.cos(angle)*30); cam.lookAt(0,0,0);
+    renderer.render(preview,cam);
+    const image = makeCanvas(width,width/2);
+    image.getContext('2d').drawImage(glCanvas,0,glCanvas.height-width/2,width,width/2,0,0,width,width/2);
+    contactImages[kind] = image;
+    preview.remove(model);
+  }
+  renderer.setViewport(oldViewport);
+}
+function drawContact(g,t,u) {
+  const image = contactImages[t.kind];
+  if (!image) return;
+  g.save(); g.translate(40*u,120*u); g.scale(u,u);
+  g.imageSmoothingQuality = 'high'; g.drawImage(image,0,0,248,124);
+  g.strokeStyle = '#8fd8ff80'; g.lineWidth = 1.5; g.strokeRect(0,0,248,124);
+  g.fillStyle = '#06111ced'; g.fillRect(0,124,248,34);
+  g.font = '20px "Share Tech Mono", monospace'; g.fillStyle = '#70ffad'; g.textAlign = 'left';
+  g.fillText(t.unit.big ? 'HEAVY TOWER' : t.kind === 'turret' ? 'GUN TOWER' : t.kind === 'drone' ? 'INTERCEPTOR' : 'RAIDER',9,148);
+  g.textAlign = 'right'; g.fillStyle = '#eef8ff'; g.fillText(Math.round(t.ahead)+' m',239,148);
+  g.restore();
+}
+
 function drawTargeting(g, W, H, u) {
   const cx = (aim.x + 1) * W / 2, cy = (1 - aim.y) * H / 2;
   const green = '#70ffad', ink = '#06111c';
@@ -2780,7 +2909,7 @@ function drawTargeting(g, W, H, u) {
   hudTargets.sort((a,b) => b.locked - a.locked || a.ahead - b.ahead);
   for (const t of hudTargets) {
     const x = (1 + t.ndc.x) * W / 2, y = (1 - t.ndc.y) * H / 2;
-    const r = clamp((t.kind === 'raider' ? 8500 : 4500) / t.ahead, 17, 82) * u;
+    const r = t.radius * u;
     if (visible.some(m => Math.hypot(m.x - x, m.y - y) < m.r + r + 10*u)) continue;
     visible.push({x,y,r:t.locked ? Math.max(29*u,r) : r,t});
     if (visible.length === 4) break;
@@ -2792,19 +2921,20 @@ function drawTargeting(g, W, H, u) {
       outline('#ff6254', 4);
       continue;
     }
-    const a = Math.max(29*u,r);
+    const a = Math.max(29*u,r), h = t.kind === 'turret' ? a : Math.max(25*u, a*0.58);
     for (const dx of [-1,1]) for (const dy of [-1,1]) {
-      g.moveTo(x+dx*a,y+dy*a*0.42); g.lineTo(x+dx*a,y+dy*a); g.lineTo(x+dx*a*0.42,y+dy*a);
+      g.moveTo(x+dx*a,y+dy*h*0.42); g.lineTo(x+dx*a,y+dy*h); g.lineTo(x+dx*a*0.42,y+dy*h);
     }
     outline(green, 4);
-    const name = t.unit.big ? 'FLAK' : t.kind === 'turret' ? 'TOWER' : t.kind.toUpperCase();
+    const name = t.unit.big ? 'FLAK' : t.kind === 'turret' ? 'TOWER' : t.kind === 'drone' ? 'INTERCEPTOR' : 'RAIDER';
+    if (!vrOn && W > H*1.25 && (x > 380*u || y > 400*u)) drawContact(g,t,u);
     const label = name + '  /  ' + (t.unit.hp || 1) + ' HP';
     g.font = 'bold ' + Math.round(21*u) + 'px "Share Tech Mono", monospace';
     const width = g.measureText(label).width + 26*u;
     const side = t.pos.x < rig.x ? -1 : 1;
     const bx = clamp(x + side*(a + 45*u + width/2), width/2 + 5*u, W-width/2-5*u);
-    const by = y + (y < H*0.24 || state.qteActive ? 1 : -1)*(a+38*u);
-    g.beginPath(); g.moveTo(x+side*a, y + Math.sign(by-y)*a); g.lineTo(bx,by); outline(green,2);
+    const by = clamp(y + (y < H*0.24 || state.qteActive ? 1 : -1)*(h+38*u), 115*u, H-32*u);
+    g.beginPath(); g.moveTo(x+side*a, y + Math.sign(by-y)*h); g.lineTo(bx,by); outline(green,2);
     g.fillStyle = green; g.fillRect(bx-width/2,by-16*u,width,32*u);
     g.textAlign = 'center'; g.fillStyle = ink; g.fillText(label,bx,by+7*u);
   }
@@ -3037,6 +3167,7 @@ function frame(now) {
   drawHUD();
 }
 reset();
+buildContactImages();
 renderer.setAnimationLoop(frame);
 window.__ready = true;
 document.getElementById('loadMsg').textContent = '';
